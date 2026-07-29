@@ -1,8 +1,8 @@
 <?php
 // ফাইল: Result_system/mark_entry.php
 session_start();
-error_reporting(E_ALL);
-ini_set('display_errors', 1);
+error_reporting(0);
+ini_set('display_errors', '0');
 
 // 🔒 শুধুমাত্র লগইন চেক থাকবে
 if(!isset($_SESSION['user_id'])) {
@@ -13,11 +13,11 @@ if(!isset($_SESSION['user_id'])) {
 include 'header.php'; 
 include 'db_config.php'; 
 
-// ডাটাবেস কনফিগারেশন
-$host_name = $_SERVER['HTTP_HOST'];
-$is_localhost = ($host_name == 'localhost' || $host_name == '127.0.0.1');
-$db_res = $is_localhost ? 'school_result_db' : 'mytkxyz1_school_result_db';
-$db_att = $is_localhost ? 'attendance' : 'mytkxyz1_attendance';
+// db_config.php থেকে Local/Live database name নেওয়া হবে
+$db_res = $db_result_name;
+$db_att = $db_att_name;
+$safe_db_res = str_replace('`', '``', $db_res);
+$safe_db_att = str_replace('`', '``', $db_att);
 
 $user_type = $_SESSION['user_type'] ?? 'teacher'; 
 $message = "";
@@ -37,59 +37,238 @@ function showMark($val) {
     return (float)$val;
 }
 
+function getMarkEntryClassNumber($className) {
+    return preg_match('/\d+/', (string)$className, $match)
+        ? (int)$match[0]
+        : 0;
+}
+
+function isJuniorIctSubject($pdoResult, $className, $subjectId) {
+    $classNumber = getMarkEntryClassNumber($className);
+
+    if (!in_array($classNumber, [6, 7, 8], true)) {
+        return false;
+    }
+
+    try {
+        $stmt = $pdoResult->prepare(
+            "SELECT subject_name
+             FROM subjects
+             WHERE id = ?
+             LIMIT 1"
+        );
+
+        $stmt->execute([(int)$subjectId]);
+        $subjectName = strtolower(
+            trim((string)$stmt->fetchColumn())
+        );
+
+        return (
+            strpos($subjectName, 'ict') !== false ||
+            strpos(
+                $subjectName,
+                'information and communication technology'
+            ) !== false
+        );
+    } catch (Throwable $e) {
+        error_log(
+            'Junior ICT detection failed: ' .
+            $e->getMessage()
+        );
+
+        return false;
+    }
+}
+
+function isSeniorIctSubject($pdoResult, $className, $subjectId) {
+    $classNumber = getMarkEntryClassNumber($className);
+
+    if (!in_array($classNumber, [9, 10], true)) {
+        return false;
+    }
+
+    try {
+        $stmt = $pdoResult->prepare(
+            "SELECT subject_name
+             FROM subjects
+             WHERE id = ?
+             LIMIT 1"
+        );
+
+        $stmt->execute([(int)$subjectId]);
+
+        $subjectName = strtolower(
+            trim((string)$stmt->fetchColumn())
+        );
+
+        return (
+            strpos($subjectName, 'ict') !== false ||
+            strpos(
+                $subjectName,
+                'information and communication technology'
+            ) !== false
+        );
+    } catch (Throwable $e) {
+        error_log(
+            'Senior ICT detection failed: ' .
+            $e->getMessage()
+        );
+
+        return false;
+    }
+}
+
+function showJuniorIctWritten($mcqMark, $writtenMark) {
+    if ($mcqMark == -1 || $writtenMark == -1) {
+        return 'A';
+    }
+
+    $mcq = (
+        $mcqMark === null ||
+        $mcqMark === ''
+    ) ? 0 : (float)$mcqMark;
+
+    $written = (
+        $writtenMark === null ||
+        $writtenMark === ''
+    ) ? 0 : (float)$writtenMark;
+
+    $total = $mcq + $written;
+
+    return $total == 0 ? '' : $total;
+}
+
 // ==========================================
-// 1. মার্ক সেভ লজিক (কোনো বাধা নেই)
+// 1. মার্ক সেভ লজিক
 // ==========================================
-if(isset($_POST['save_marks'])) {
-    
-    $p_exam_id = $_POST['exam_id'];
-    $p_class_name = $_POST['class_name'];
-    $p_section_name = $_POST['section_name']; 
-    $p_subject_id = $_POST['subject_id'];
-    
-    $count = 0;
-    if(isset($_POST['student_ids'])) {
-        foreach($_POST['student_ids'] as $sid) {
-            $mcq = processMarkInput($_POST['mcq'][$sid]);
-            $written = processMarkInput($_POST['written'][$sid]);
-            $practical = processMarkInput($_POST['practical'][$sid]);
-            
-            // ক্যালকুলেশন (A = 0 ধরে যোগ হবে)
+if (isset($_POST['save_marks'])) {
+    $p_exam_id = $_POST['exam_id'] ?? '';
+    $p_class_name = $_POST['class_name'] ?? '';
+    $p_section_name = $_POST['section_name'] ?? '';
+    $p_subject_id = $_POST['subject_id'] ?? '';
+
+    $student_ids = $_POST['student_ids'] ?? [];
+    $success_count = 0;
+    $failed_count = 0;
+
+    $save_is_junior_ict = isJuniorIctSubject(
+        $pdo_result,
+        $p_class_name,
+        $p_subject_id
+    );
+
+    $save_is_senior_ict = isSeniorIctSubject(
+        $pdo_result,
+        $p_class_name,
+        $p_subject_id
+    );
+
+    if (empty($student_ids)) {
+        $message = "<div class='alert alert-danger'>কোনো ছাত্রের তথ্য পাওয়া যায়নি। আবার তালিকা লোড করে সেভ করুন।</div>";
+    } else {
+        $sql = "INSERT INTO marks
+                (exam_id, student_id, class_name, subject_id, mcq_mark, written_mark, practical_mark, total_mark, grade_point, letter_grade)
+                VALUES
+                (:eid, :sid, :cls, :sub, :mcq, :wri, :prac, :tot, :gpa, :grade)
+                ON DUPLICATE KEY UPDATE
+                class_name = :u_cls,
+                mcq_mark = :u_mcq,
+                written_mark = :u_wri,
+                practical_mark = :u_prac,
+                total_mark = :u_tot,
+                grade_point = :u_gpa,
+                letter_grade = :u_grade";
+
+        $stmt = $pdo_result->prepare($sql);
+
+        foreach ($student_ids as $sid) {
+            if ($save_is_senior_ict) {
+                // Class 9-10 ICT-তে Written column নেই।
+                $written = 0;
+            } else {
+                $written = processMarkInput(
+                    $_POST['written'][$sid] ?? ''
+                );
+            }
+
+            if ($save_is_junior_ict) {
+                // Class 6-8 ICT:
+                // MCQ + Written একটি combined Written field।
+                $mcq = 0;
+            } else {
+                $mcq = processMarkInput(
+                    $_POST['mcq'][$sid] ?? ''
+                );
+            }
+
+            $practical = processMarkInput(
+                $_POST['practical'][$sid] ?? ''
+            );
+
+            // A হলে total-এর জন্য 0 ধরা হবে
             $calc_mcq = ($mcq == -1) ? 0 : $mcq;
             $calc_written = ($written == -1) ? 0 : $written;
             $calc_practical = ($practical == -1) ? 0 : $practical;
-            
             $total = $calc_mcq + $calc_written + $calc_practical;
-            
-            // অটোমেটিক গ্রেড জেনারেশন
-            $gpa = 0.00; $grade = 'F';
-            if($total >= 80) { $gpa=5.00; $grade='A+'; }
-            elseif($total >= 70) { $gpa=4.00; $grade='A'; }
-            elseif($total >= 60) { $gpa=3.50; $grade='A-'; }
-            elseif($total >= 50) { $gpa=3.00; $grade='B'; }
-            elseif($total >= 40) { $gpa=2.00; $grade='C'; }
-            elseif($total >= 33) { $gpa=1.00; $grade='D'; }
-            
+
+            $gpa = 0.00;
+            $grade = 'F';
+
+            if ($total >= 80) {
+                $gpa = 5.00;
+                $grade = 'A+';
+            } elseif ($total >= 70) {
+                $gpa = 4.00;
+                $grade = 'A';
+            } elseif ($total >= 60) {
+                $gpa = 3.50;
+                $grade = 'A-';
+            } elseif ($total >= 50) {
+                $gpa = 3.00;
+                $grade = 'B';
+            } elseif ($total >= 40) {
+                $gpa = 2.00;
+                $grade = 'C';
+            } elseif ($total >= 33) {
+                $gpa = 1.00;
+                $grade = 'D';
+            }
+
             try {
-                // মার্কস ডাটাবেসে সেভ বা আপডেট
-                $sql = "INSERT INTO $db_res.marks 
-                        (exam_id, student_id, class_name, subject_id, mcq_mark, written_mark, practical_mark, total_mark, grade_point, letter_grade) 
-                        VALUES (:eid, :sid, :cls, :sub, :mcq, :wri, :prac, :tot, :gpa, :grade)
-                        ON DUPLICATE KEY UPDATE 
-                        mcq_mark=:mcq, written_mark=:wri, practical_mark=:prac, total_mark=:tot, grade_point=:gpa, letter_grade=:grade";
-                
-                $stmt = $pdo_result->prepare($sql);
                 $stmt->execute([
-                    ':eid' => $p_exam_id, ':sid' => $sid, ':cls' => $p_class_name, ':sub' => $p_subject_id,
-                    ':mcq' => $mcq, ':wri' => $written, ':prac' => $practical,
-                    ':tot' => $total, ':gpa' => $gpa, ':grade' => $grade
+                    ':eid' => $p_exam_id,
+                    ':sid' => $sid,
+                    ':cls' => $p_class_name,
+                    ':sub' => $p_subject_id,
+                    ':mcq' => $mcq,
+                    ':wri' => $written,
+                    ':prac' => $practical,
+                    ':tot' => $total,
+                    ':gpa' => $gpa,
+                    ':grade' => $grade,
+                    ':u_cls' => $p_class_name,
+                    ':u_mcq' => $mcq,
+                    ':u_wri' => $written,
+                    ':u_prac' => $practical,
+                    ':u_tot' => $total,
+                    ':u_gpa' => $gpa,
+                    ':u_grade' => $grade,
                 ]);
-                $count++;
-            } catch(PDOException $e) {
-                $message = "<div class='alert alert-danger'>Error saving ID $sid: " . $e->getMessage() . "</div>";
+
+                $success_count++;
+            } catch (PDOException $e) {
+                $failed_count++;
+                error_log('Mark save failed for student ID ' . $sid . ': ' . $e->getMessage());
             }
         }
-        $message = "<div class='alert alert-success shadow-sm border-0'><i class='fas fa-check-circle'></i> সফলভাবে $count জন ছাত্রের মার্ক সেভ হয়েছে!</div>";
+
+        if ($failed_count === 0) {
+            $message = "<div class='alert alert-success shadow-sm border-0'><i class='fas fa-check-circle'></i> সফলভাবে {$success_count} জন ছাত্রের মার্ক সেভ হয়েছে!</div>";
+        } elseif ($success_count > 0) {
+            $message = "<div class='alert alert-warning shadow-sm border-0'>সফলভাবে {$success_count} জনের মার্ক সেভ হয়েছে, {$failed_count} জনের সেভ হয়নি।</div>";
+        } else {
+            $message = "<div class='alert alert-danger shadow-sm border-0'>মার্ক সেভ হয়নি। Database user-এর INSERT/UPDATE privilege পরীক্ষা করুন।</div>";
+        }
     }
 }
 
@@ -105,8 +284,8 @@ if(isset($_POST['search'])) {
     // সরাসরি ছাত্র লোড হবে
     $sql = "SELECT s.id, s.name, s.roll_number, 
             m.mcq_mark, m.written_mark, m.practical_mark, m.total_mark 
-            FROM $db_att.students s 
-            LEFT JOIN $db_res.marks m 
+            FROM `{$safe_db_att}`.`students` s 
+            LEFT JOIN `{$safe_db_res}`.`marks` m 
             ON s.id = m.student_id AND m.exam_id = :eid AND m.subject_id = :sub
             WHERE s.class = :cls AND s.section = :sec 
             ORDER BY s.roll_number ASC"; 
@@ -118,10 +297,25 @@ if(isset($_POST['search'])) {
             ':eid' => $exam_id, ':sub' => $subject_id
         ]);
         $students = $stmt->fetchAll();
+
+        $is_junior_ict = isJuniorIctSubject(
+            $pdo_result,
+            $class_name,
+            $subject_id
+        );
+
+        $is_senior_ict = isSeniorIctSubject(
+            $pdo_result,
+            $class_name,
+            $subject_id
+        );
     } catch(PDOException $e) {
         $message = "<div class='alert alert-danger'>Error: " . $e->getMessage() . "</div>";
     }
 }
+
+$is_junior_ict = $is_junior_ict ?? false;
+$is_senior_ict = $is_senior_ict ?? false;
 ?>
 
 <style>
@@ -155,7 +349,7 @@ if(isset($_POST['search'])) {
                         <option value="">নির্বাচন করুন...</option>
                         <?php
                         // এখানে is_published=0 শর্তটিও তুলে দেওয়া হয়েছে, সব পরীক্ষা দেখাবে
-                        $exams = $pdo_result->query("SELECT * FROM $db_res.exams ORDER BY id DESC")->fetchAll();
+                        $exams = $pdo_result->query("SELECT * FROM exams ORDER BY id DESC")->fetchAll();
                         foreach($exams as $ex) {
                             $sel = (isset($exam_id) && $ex['id'] == $exam_id) ? 'selected' : '';
                             echo "<option value='{$ex['id']}' $sel>{$ex['exam_name']} ({$ex['session_year']})</option>";
@@ -169,7 +363,7 @@ if(isset($_POST['search'])) {
                     <select name="class_name" id="class_select" class="form-control" required>
                         <option value="">ক্লাস নির্বাচন করুন...</option>
                         <?php
-                        $classes = $pdo_att->query("SELECT DISTINCT class FROM $db_att.students ORDER BY class ASC")->fetchAll();
+                        $classes = $pdo_att->query("SELECT DISTINCT class FROM students ORDER BY class ASC")->fetchAll();
                         foreach($classes as $cls) {
                             $sel = (isset($class_name) && $cls['class'] == $class_name) ? 'selected' : '';
                             echo "<option value='{$cls['class']}' $sel>{$cls['class']}</option>";
@@ -192,7 +386,7 @@ if(isset($_POST['search'])) {
                         <option value="">প্রথমে সেকশন বাছুন</option>
                         <?php 
                         if(isset($subject_id) && $subject_id != "") {
-                            $sub_q = $pdo_result->prepare("SELECT * FROM $db_res.subjects WHERE id = ?");
+                            $sub_q = $pdo_result->prepare("SELECT * FROM subjects WHERE id = ?");
                             $sub_q->execute([$subject_id]);
                             $f_sub = $sub_q->fetch();
                             if($f_sub) echo "<option value='$subject_id' selected>{$f_sub['subject_name']}</option>";
@@ -227,11 +421,64 @@ if(isset($_POST['search'])) {
                 <table class="table table-box align-middle mb-0">
                     <thead>
                         <tr>
-                            <th class="ps-4" width="25%">স্টুডেন্ট ইনফো</th>
-                            <th class="text-center" width="20%">MCQ</th>
-                            <th class="text-center" width="20%">Written</th>
-                            <th class="text-center" width="20%">Practical</th>
-                            <th class="text-center" width="15%">মোট</th>
+                            <?php if ($is_junior_ict): ?>
+                                <th class="ps-4" width="30%">
+                                    স্টুডেন্ট ইনফো
+                                </th>
+
+                                <th class="text-center" width="30%">
+                                    Written
+                                    <small class="d-block text-muted text-capitalize">
+                                        MCQ + Written
+                                    </small>
+                                </th>
+
+                                <th class="text-center" width="25%">
+                                    Practical
+                                </th>
+
+                                <th class="text-center" width="15%">
+                                    মোট
+                                </th>
+
+                            <?php elseif ($is_senior_ict): ?>
+                                <th class="ps-4" width="30%">
+                                    স্টুডেন্ট ইনফো
+                                </th>
+
+                                <th class="text-center" width="30%">
+                                    MCQ
+                                </th>
+
+                                <th class="text-center" width="25%">
+                                    Practical
+                                </th>
+
+                                <th class="text-center" width="15%">
+                                    মোট
+                                </th>
+
+                            <?php else: ?>
+                                <th class="ps-4" width="25%">
+                                    স্টুডেন্ট ইনফো
+                                </th>
+
+                                <th class="text-center" width="20%">
+                                    Written
+                                </th>
+
+                                <th class="text-center" width="20%">
+                                    MCQ
+                                </th>
+
+                                <th class="text-center" width="20%">
+                                    Practical
+                                </th>
+
+                                <th class="text-center" width="15%">
+                                    মোট
+                                </th>
+                            <?php endif; ?>
                         </tr>
                     </thead>
                     <tbody>
@@ -245,18 +492,78 @@ if(isset($_POST['search'])) {
                                     <span class="fw-bold text-primary">Roll: <?php echo $stu['roll_number']; ?></span>
                                 </div>
                             </td>
+                            <?php if (!$is_senior_ict): ?>
+                                <td class="p-2">
+                                    <input
+                                        type="text"
+                                        name="written[<?php echo $stu['id']; ?>]"
+                                        class="box-input"
+                                        oninput="calculateTotal(<?php echo $stu['id']; ?>)"
+                                        onfocus="this.select()"
+                                        id="written_<?php echo $stu['id']; ?>"
+                                        placeholder="0"
+                                        value="<?php
+                                            echo $is_junior_ict
+                                                ? showJuniorIctWritten(
+                                                    $stu['mcq_mark'],
+                                                    $stu['written_mark']
+                                                )
+                                                : showMark(
+                                                    $stu['written_mark']
+                                                );
+                                        ?>"
+                                    >
+                                </td>
+                            <?php endif; ?>
+
+                            <?php if (!$is_junior_ict): ?>
+                                <td class="p-2">
+                                    <input
+                                        type="text"
+                                        name="mcq[<?php echo $stu['id']; ?>]"
+                                        class="box-input"
+                                        oninput="calculateTotal(<?php echo $stu['id']; ?>)"
+                                        onfocus="this.select()"
+                                        id="mcq_<?php echo $stu['id']; ?>"
+                                        placeholder="0"
+                                        value="<?php echo showMark($stu['mcq_mark']); ?>"
+                                    >
+                                </td>
+                            <?php endif; ?>
+
                             <td class="p-2">
-                                <input type="text" name="mcq[<?php echo $stu['id']; ?>]" class="box-input" oninput="calculateTotal(<?php echo $stu['id']; ?>)" onfocus="this.select()" id="mcq_<?php echo $stu['id']; ?>" placeholder="0" value="<?php echo showMark($stu['mcq_mark']); ?>">
-                            </td>
-                            <td class="p-2">
-                                <input type="text" name="written[<?php echo $stu['id']; ?>]" class="box-input" oninput="calculateTotal(<?php echo $stu['id']; ?>)" onfocus="this.select()" id="written_<?php echo $stu['id']; ?>" placeholder="0" value="<?php echo showMark($stu['written_mark']); ?>">
-                            </td>
-                            <td class="p-2">
-                                <input type="text" name="practical[<?php echo $stu['id']; ?>]" class="box-input" oninput="calculateTotal(<?php echo $stu['id']; ?>)" onfocus="this.select()" id="prac_<?php echo $stu['id']; ?>" placeholder="0" value="<?php echo showMark($stu['practical_mark']); ?>">
+                                <input
+                                    type="text"
+                                    name="practical[<?php echo $stu['id']; ?>]"
+                                    class="box-input"
+                                    oninput="calculateTotal(<?php echo $stu['id']; ?>)"
+                                    onfocus="this.select()"
+                                    id="prac_<?php echo $stu['id']; ?>"
+                                    placeholder="0"
+                                    value="<?php echo showMark($stu['practical_mark']); ?>"
+                                >
                             </td>
                             <td class="text-center">
                                 <span class="total-badge" id="total_<?php echo $stu['id']; ?>">
-                                    <?php echo $stu['total_mark'] > 0 ? (float)$stu['total_mark'] : '0'; ?>
+                                    <?php
+                                    if ($is_senior_ict) {
+                                        $displayMcq =
+                                            $stu['mcq_mark'] == -1
+                                                ? 0
+                                                : (float)$stu['mcq_mark'];
+
+                                        $displayPractical =
+                                            $stu['practical_mark'] == -1
+                                                ? 0
+                                                : (float)$stu['practical_mark'];
+
+                                        echo $displayMcq + $displayPractical;
+                                    } else {
+                                        echo $stu['total_mark'] > 0
+                                            ? (float)$stu['total_mark']
+                                            : '0';
+                                    }
+                                    ?>
                                 </span>
                             </td>
                         </tr>
@@ -277,21 +584,53 @@ if(isset($_POST['search'])) {
 
 <script>
 function calculateTotal(sid) {
-    let mcqInput = document.getElementById('mcq_' + sid);
-    let writtenInput = document.getElementById('written_' + sid);
-    let pracInput = document.getElementById('prac_' + sid);
+    let writtenInput =
+        document.getElementById('written_' + sid);
 
-    let mcqVal = mcqInput.value.trim().toUpperCase();
-    let writtenVal = writtenInput.value.trim().toUpperCase();
-    let pracVal = pracInput.value.trim().toUpperCase();
+    let mcqInput =
+        document.getElementById('mcq_' + sid);
 
-    let mcq = (mcqVal === 'A') ? 0 : (parseFloat(mcqVal) || 0);
-    let written = (writtenVal === 'A') ? 0 : (parseFloat(writtenVal) || 0);
-    let prac = (pracVal === 'A') ? 0 : (parseFloat(pracVal) || 0);
+    let pracInput =
+        document.getElementById('prac_' + sid);
 
-    updateStyle(mcqInput, mcqVal);
-    updateStyle(writtenInput, writtenVal);
-    updateStyle(pracInput, pracVal);
+    let writtenVal = writtenInput
+        ? writtenInput.value.trim().toUpperCase()
+        : '';
+
+    let mcqVal = mcqInput
+        ? mcqInput.value.trim().toUpperCase()
+        : '';
+
+    let pracVal = pracInput
+        ? pracInput.value.trim().toUpperCase()
+        : '';
+
+    let written =
+        (writtenVal === 'A')
+            ? 0
+            : (parseFloat(writtenVal) || 0);
+
+    let mcq =
+        (mcqVal === 'A')
+            ? 0
+            : (parseFloat(mcqVal) || 0);
+
+    let prac =
+        (pracVal === 'A')
+            ? 0
+            : (parseFloat(pracVal) || 0);
+
+    if (writtenInput) {
+        updateStyle(writtenInput, writtenVal);
+    }
+
+    if (mcqInput) {
+        updateStyle(mcqInput, mcqVal);
+    }
+
+    if (pracInput) {
+        updateStyle(pracInput, pracVal);
+    }
 
     let total = mcq + written + prac;
     let totalSpan = document.getElementById('total_' + sid);

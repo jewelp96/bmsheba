@@ -21,6 +21,118 @@ $result_type = "single";
 $students = [];
 $subjects = [];
 $marks_array = [];
+$section_group = 'Common';
+
+function normalizeTabulationGroup($group) {
+    $group = strtolower(trim((string)$group));
+
+    if (in_array($group, ['science', 'sci'], true)) {
+        return 'Science';
+    }
+
+    if (in_array($group, ['commerce', 'business studies', 'business', 'com'], true)) {
+        return 'Commerce';
+    }
+
+    if (in_array($group, ['arts', 'humanities', 'humanity'], true)) {
+        return 'Arts';
+    }
+
+    return 'Common';
+}
+
+function normalizeTabulationSubjectName($name) {
+    $name = strtolower(trim((string)$name));
+    $name = str_replace(['&', '_'], [' and ', ' '], $name);
+    $name = preg_replace('/\s+/', ' ', $name);
+    return $name;
+}
+
+function tabulationSubjectContainsAny($subjectName, array $keywords) {
+    $subjectName = normalizeTabulationSubjectName($subjectName);
+
+    foreach ($keywords as $keyword) {
+        if (strpos($subjectName, strtolower($keyword)) !== false) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function isTabulationSubjectAllowedForGroup($subjectName, $group) {
+    $group = normalizeTabulationGroup($group);
+    $normalized = normalizeTabulationSubjectName($subjectName);
+
+    // Class 9–10-এর সব group-এর common subject
+    if (tabulationSubjectContainsAny($normalized, [
+        'bangla-i', 'bangla-ii', 'bangla-1', 'bangla-2',
+        'bangla 1', 'bangla 2', 'bangla-1st', 'bangla-2nd',
+        'english-i', 'english-ii', 'english-1', 'english-2',
+        'english 1', 'english 2', 'english-1st', 'english-2nd',
+        'ict', 'information and communication technology',
+        'religion', 'islam', 'hindu', 'buddhist', 'christian',
+        'physical education', 'physical education and health',
+        'career education'
+    ])) {
+        return true;
+    }
+
+    // শুধু Math/Mathematics exact name common। Higher Math এখানে common নয়।
+    if (in_array($normalized, ['math', 'mathematic', 'mathematics'], true)) {
+        return true;
+    }
+
+    // BGS শুধু Science group-এর জন্য।
+    $scienceSubjects = [
+        'bgs', 'bangladesh and global', 'bangladesh and global studies',
+        'higher math', 'physics', 'chemistry', 'biology'
+    ];
+
+    // Commerce group-এ BGS থাকবে না।
+    $commerceSubjects = [
+        'science', 'general science',
+        'accounting', 'finance', 'banking', 'entrepreneurship',
+        'agri', 'agriculture'
+    ];
+
+    // Arts group-এও BGS থাকবে না।
+    $artsSubjects = [
+        'science', 'general science',
+        'history', 'civics', 'geography',
+        'agri', 'agriculture'
+    ];
+
+    if ($group === 'Science') {
+        return tabulationSubjectContainsAny($subjectName, $scienceSubjects);
+    }
+
+    if ($group === 'Commerce') {
+        return tabulationSubjectContainsAny($subjectName, $commerceSubjects);
+    }
+
+    if ($group === 'Arts') {
+        return tabulationSubjectContainsAny($subjectName, $artsSubjects);
+    }
+
+    // Group assignment না থাকলে পুরোনো behaviour বজায় রাখতে সব subject দেখাবে।
+    return true;
+}
+
+function shouldShowTabulationPractical(array $subject, $className) {
+    $classNumber = (int)preg_replace('/[^0-9]/', '', (string)$className);
+
+    // Class 9–10: database-এ practical full mark থাকলেই P column দেখাবে।
+    if (in_array($classNumber, [9, 10], true)) {
+        return (int)($subject['prac_full'] ?? 0) > 0;
+    }
+
+    // Class 6–8-এর আগের rule অপরিবর্তিত।
+    $isJunior = in_array($classNumber, [6, 7, 8], true);
+    $isIct = stripos((string)$subject['subject_name'], 'ICT') !== false;
+
+    return !$isJunior || $isIct;
+}
 
 if(isset($_POST['search'])) {
     
@@ -52,11 +164,143 @@ if(isset($_POST['search'])) {
     $class_name = $req_class;
     $section_name = $req_section;
 
+    // Class 9–10-এর section/group শনাক্ত করা
+    $class_number = (int)preg_replace('/[^0-9]/', '', (string)$class_name);
+
+    if (in_array($class_number, [9, 10], true)) {
+        try {
+            $group_stmt = $pdo_result->prepare("\n                SELECT group_name\n                FROM class_teachers\n                WHERE class_name = ?\n                  AND section_name = ?\n                  AND group_name IN ('Science', 'Commerce', 'Arts')\n                ORDER BY id DESC\n                LIMIT 1\n            ");
+            $group_stmt->execute([$class_name, $section_name]);
+            $section_group = normalizeTabulationGroup($group_stmt->fetchColumn());
+        } catch (Exception $e) {
+            $section_group = 'Common';
+        }
+    }
+
     // ১. সাবজেক্ট আনা
     $sub_sql = "SELECT * FROM $db_res.subjects WHERE class_name = :cls ORDER BY id ASC";
     $stmt = $pdo_result->prepare($sub_sql);
     $stmt->execute([':cls' => $class_name]);
     $subjects = $stmt->fetchAll();
+
+    // Class 9–10: assigned group অনুযায়ী subject filter
+    if (in_array($class_number, [9, 10], true)) {
+        $subjects = array_values(array_filter(
+            $subjects,
+            function ($subject) use ($section_group) {
+                return isTabulationSubjectAllowedForGroup(
+                    $subject['subject_name'],
+                    $section_group
+                );
+            }
+        ));
+    }
+
+    /*
+     * Subject order fix:
+     * Bangla-II যেকোনো ID-তে থাকলেও Bangla-I-এর ঠিক পরের column-এ দেখাবে।
+     * অন্য সব subject-এর আগের order অপরিবর্তিত থাকবে।
+     */
+    $bangla_first_index = null;
+    $bangla_second_index = null;
+
+    foreach ($subjects as $index => $subject) {
+        $normalized_name = strtolower(
+            preg_replace('/[^a-z0-9]/i', '', $subject['subject_name'])
+        );
+
+        if (in_array($normalized_name, [
+            'banglai',
+            'bangla1',
+            'bangla1st',
+            'banglafirst',
+            'banglafirstpaper'
+        ], true)) {
+            $bangla_first_index = $index;
+        }
+
+        if (in_array($normalized_name, [
+            'banglaii',
+            'bangla2',
+            'bangla2nd',
+            'banglasecond',
+            'banglasecondpaper'
+        ], true)) {
+            $bangla_second_index = $index;
+        }
+    }
+
+    if (
+        $bangla_first_index !== null &&
+        $bangla_second_index !== null &&
+        $bangla_second_index !== ($bangla_first_index + 1)
+    ) {
+        $bangla_second_subject = $subjects[$bangla_second_index];
+
+        array_splice($subjects, $bangla_second_index, 1);
+
+        // Bangla-II আগে থাকলে Bangla-I-এর index এক ধাপ কমে যাবে।
+        if ($bangla_second_index < $bangla_first_index) {
+            $bangla_first_index--;
+        }
+
+        array_splice(
+            $subjects,
+            $bangla_first_index + 1,
+            0,
+            [$bangla_second_subject]
+        );
+    }
+
+    /*
+     * Commerce subject order fix:
+     * Agri Studies/Agriculture, Business Entrepreneurship-এর ঠিক পরে থাকবে।
+     * অন্য subject-এর আগের order অপরিবর্তিত থাকবে।
+     */
+    $business_entrepreneurship_index = null;
+    $agri_subject_index = null;
+
+    foreach ($subjects as $index => $subject) {
+        $normalized_name = strtolower(
+            preg_replace('/[^a-z0-9]/i', '', $subject['subject_name'])
+        );
+
+        if (
+            strpos($normalized_name, 'businessentrepreneurship') !== false ||
+            $normalized_name === 'entrepreneurship'
+        ) {
+            $business_entrepreneurship_index = $index;
+        }
+
+        if (
+            strpos($normalized_name, 'agristudies') !== false ||
+            strpos($normalized_name, 'agriculture') !== false ||
+            $normalized_name === 'agri'
+        ) {
+            $agri_subject_index = $index;
+        }
+    }
+
+    if (
+        $business_entrepreneurship_index !== null &&
+        $agri_subject_index !== null &&
+        $agri_subject_index !== ($business_entrepreneurship_index + 1)
+    ) {
+        $agri_subject = $subjects[$agri_subject_index];
+
+        array_splice($subjects, $agri_subject_index, 1);
+
+        if ($agri_subject_index < $business_entrepreneurship_index) {
+            $business_entrepreneurship_index--;
+        }
+
+        array_splice(
+            $subjects,
+            $business_entrepreneurship_index + 1,
+            0,
+            [$agri_subject]
+        );
+    }
 
     // ২. স্টুডেন্ট আনা
     $stu_sql = "SELECT id, name, section, roll_number FROM $db_att.students 
@@ -148,9 +392,7 @@ function getGradeFromScore($obtained, $full_mark, $pdo) {
                     <?php foreach($subjects as $sub): 
                         $display_full = ($result_type == 'grand_final') ? $sub['full_mark'] * 2 : $sub['full_mark'];
                         
-                        $is_junior = ($class_name == 6 || $class_name == 7 || $class_name == 8);
-                        $is_ict = (stripos($sub['subject_name'], 'ICT') !== false);
-                        $show_practical = !$is_junior || $is_ict;
+                        $show_practical = shouldShowTabulationPractical($sub, $class_name);
                         $colspan = $show_practical ? 5 : 4;
                     ?>
                         <th colspan="<?php echo $colspan; ?>" class="text-uppercase" style="border-bottom: 2px solid #000;">
@@ -165,9 +407,7 @@ function getGradeFromScore($obtained, $full_mark, $pdo) {
                 </tr>
                 <tr>
                     <?php foreach($subjects as $sub): 
-                        $is_junior = ($class_name == 6 || $class_name == 7 || $class_name == 8);
-                        $is_ict = (stripos($sub['subject_name'], 'ICT') !== false);
-                        $show_practical = !$is_junior || $is_ict;
+                        $show_practical = shouldShowTabulationPractical($sub, $class_name);
                     ?>
                         <th>CQ</th>
                         <th>MCQ</th>
@@ -199,9 +439,7 @@ function getGradeFromScore($obtained, $full_mark, $pdo) {
                     <?php foreach($subjects as $sub): ?>
                         <?php 
                             $sub_id = $sub['id'];
-                            $is_junior = ($class_name == 6 || $class_name == 7 || $class_name == 8);
-                            $is_ict = (stripos($sub['subject_name'], 'ICT') !== false);
-                            $show_practical = !$is_junior || $is_ict;
+                            $show_practical = shouldShowTabulationPractical($sub, $class_name);
 
                             if(isset($marks_array[$sid][$sub_id])) {
                                 $m = $marks_array[$sid][$sub_id];

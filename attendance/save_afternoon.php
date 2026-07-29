@@ -9,7 +9,7 @@ if (!isset($_SESSION['user_id']) || !in_array($_SESSION['role'], ['teacher', 'ad
 $api_info = [
     'url'       => 'http://bulksmsbd.net/api/smsapi',
     'api_key'   => 'jTwFY0duEJSLBlXQpnbi',
-    'sender_id' => '8809617623972'
+    'sender_id' => '880961762397'
 ];
 
 function sendSMS($phone, $message, $api_info) {
@@ -129,7 +129,7 @@ try {
         if ($stu && !empty($stu['parent_phone'])) {
             $phone = trim($stu['parent_phone']);
             if ($phone !== '' && !in_array($phone, $sent_numbers)) {
-                $msg = "আপনার সন্তান আজ {$date} দুপুরের সেশনে অনুপস্থিত।।-BMUSC";
+                $msg = "আপনার সন্তান আজ {$date} দুপুরের সেশনে অনুপস্থিত। (Fine: {$afternoon_fine_rate} Tk)।-BMUSC";
                 $sms_status = sendSMS($phone, $msg, $api_info);
 
                 $stmt_log->execute([$sid, $stu['name'], $phone, $msg, $sms_status]);

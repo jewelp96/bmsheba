@@ -7,11 +7,11 @@ if (!isset($_SESSION['user_id']) || !in_array($_SESSION['role'], ['teacher', 'ad
     exit;
 }
 
-// SMS API
+// SMS API (আপনার আগের তথ্য অপরিবর্তিত রাখা হয়েছে)
 $api_info = [
     'url'       => 'http://bulksmsbd.net/api/smsapi',
     'api_key'   => 'jTwFY0duEJSLBlXQpnbi',
-    'sender_id' => '880961762397'
+    'sender_id' => '8809617623972'
 ];
 
 function sendSMS($phone, $message, $api_info) {
@@ -39,32 +39,29 @@ $class           = $_POST['class'] ?? '';
 $section         = $_POST['section'] ?? '';
 $session_name    = $_POST['session'] ?? 'morning';
 $date            = $_POST['b_date'] ?? '';
-$attendance_data = $_POST['attendance'] ?? []; // ✅ checked => present
+$attendance_data = $_POST['attendance'] ?? []; // checked => present
 $teacher_id      = $_SESSION['user_id'];
 
 if (!$class || !$section || !$date) {
     die("Missing class/section/date");
 }
 
-// Future date block
 $today = date('Y-m-d');
-if ($date > $today) die("Future date allowed na.");
+if ($date > $today) die("ভবিষ্যতের তারিখের হাজিরা দেওয়া সম্ভব নয়।");
 
-// Backdate হলে SMS OFF (শুধু আজকে হলে allow)
+// SMS পাঠানোর সিদ্ধান্ত
 $send_sms = false;
 if ($date === $today && isset($_POST['send_sms'])) {
     $send_sms = true;
 }
 
-/* ---------- Fine rule load ---------- */
+/* ---------- Fine rule load (অপরিবর্তিত) ---------- */
 $morning_fine_rate = 0;
 $afternoon_fine_rate = 0;
-
 $stmt_rules = $pdo->query("SELECT * FROM fine_setting");
 $fine_rules = $stmt_rules->fetchAll(PDO::FETCH_ASSOC);
 $matched_rule = null;
 
-// Section high priority
 foreach ($fine_rules as $rule) {
     if (strcasecmp(trim($rule['class_group']), trim($section)) == 0) {
         $matched_rule = $rule;
@@ -72,7 +69,6 @@ foreach ($fine_rules as $rule) {
     }
 }
 
-// Class low priority
 if (!$matched_rule) {
     foreach ($fine_rules as $rule) {
         $rule_name = trim($rule['class_group']);
@@ -105,82 +101,87 @@ $pdo->beginTransaction();
 try {
     $absent_students = [];
 
-    // backdate date দিয়ে morning status check
+    // সেশন চেক করার কুয়েরি
     $stmt_check_morning = $pdo->prepare("
         SELECT status FROM attendance
         WHERE student_id = ? AND attendance_date = ? AND attendance_session = 'morning'
         LIMIT 1
     ");
 
+    // INSERT কুয়েরি (আপনার রিপোর্টের সাথে মিল রেখে class এবং status ঠিক করা হয়েছে)
     $stmt_save = $pdo->prepare("
-        INSERT INTO attendance
+        INSERT INTO attendance 
             (student_id, attendance_date, attendance_session, status, teacher_id, class, fine_amount, fine_status)
-        VALUES
+        VALUES 
             (?, ?, ?, ?, ?, ?, ?, ?)
         ON DUPLICATE KEY UPDATE
-            status     = VALUES(status),
-            fine_amount= VALUES(fine_amount),
-            fine_status= VALUES(fine_status),
-            teacher_id = VALUES(teacher_id)
+            status      = VALUES(status),
+            fine_amount = VALUES(fine_amount),
+            fine_status = VALUES(fine_status),
+            teacher_id  = VALUES(teacher_id),
+            class       = VALUES(class)
     ");
 
     foreach ($students as $st) {
         $student_id = (int)$st['id'];
 
-        // ✅ MAIN RULE: checked = present, unchecked = absent
+        // চেকবক্স টিক দিলে 'present', না দিলে 'absent'
         $status = isset($attendance_data[$student_id]) ? 'present' : 'absent';
 
         $fine_amount = 0;
-
         if ($status === 'absent') {
             if ($session_name === 'morning') {
                 $fine_amount = $morning_fine_rate;
             } elseif ($session_name === 'afternoon') {
                 $stmt_check_morning->execute([$student_id, $date]);
                 $morning_status = $stmt_check_morning->fetchColumn();
-
+                // শুধু যদি সকালে উপস্থিত থাকে এবং দুপুরে না আসে তবেই জরিমানা
                 if ($morning_status === 'present') {
                     $fine_amount = $afternoon_fine_rate;
-                } else {
-                    $fine_amount = 0;
                 }
             }
         }
 
         $fine_status = ($fine_amount > 0) ? 'unpaid' : 'none';
 
+        // ডাটাবেজে সেভ করুন
         $stmt_save->execute([
-            $student_id, $date, $session_name, $status,
-            $teacher_id, $class, $fine_amount, $fine_status
+            $student_id, 
+            $date, 
+            $session_name, 
+            $status,
+            $teacher_id, 
+            $class, 
+            $fine_amount, 
+            $fine_status
         ]);
 
-        if ($status === 'absent') $absent_students[] = $student_id;
+        if ($status === 'absent') {
+            $absent_students[] = $student_id;
+        }
     }
 
-    /* ---------- SMS: only if today and checkbox checked ---------- */
+    /* ---------- SMS Logic (অপরিবর্তিত) ---------- */
     if ($send_sms && !empty($absent_students)) {
         $sent_numbers = [];
         $session_bn = ($session_name === 'morning') ? 'সকাল' : 'দুপুর';
-
         foreach ($students as $st) {
             if (!in_array((int)$st['id'], $absent_students, true)) continue;
-
             $phone = trim($st['parent_phone']);
             if ($phone && !in_array($phone, $sent_numbers, true)) {
                 $msg = "আপনার সন্তান আজ {$date} তারিখে {$session_bn} সেশনে অনুপস্থিত।";
                 $response = sendSMS($phone, $msg, $api_info);
-                $sms_status = (stripos($response, "success") !== false || stripos($response, "Successfully") !== false) ? "success" : "failed";
-
+                $sms_status = (stripos($response, "success") !== false) ? "success" : "failed";
                 $log_stmt = $pdo->prepare("INSERT INTO sms_logs (student_id, student_name, phone, message, status, sent_at) VALUES (?, ?, ?, ?, ?, NOW())");
                 $log_stmt->execute([(int)$st['id'], $st['name'], $phone, $msg, $sms_status]);
-
                 $sent_numbers[] = $phone;
             }
         }
     }
 
     $pdo->commit();
-    header("Location: backdate_attendance.php?class=" . urlencode($class) . "&section=" . urlencode($section) . "&saved=1");
+    // রিডাইরেক্ট (নামটি আপনার ফাইলের সাথে মিলিয়ে নিন backdateed.php না কি backdate_attendance.php)
+   header("Location: backdate_attendance.php?class=" . urlencode($class) . "&section=" . urlencode($section) . "&saved=1");
     exit;
 
 } catch (Exception $e) {

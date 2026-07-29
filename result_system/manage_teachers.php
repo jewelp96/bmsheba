@@ -1,161 +1,267 @@
 <?php
-// ফাইল: Result_system/manage_teachers.php
-session_start();
+// File: result_system/manage_teachers.php
 
-// ========================================================
-// 🔒 সিকিউরিটি চেক (লগইন ছাড়া প্রবেশ নিষেধ)
-// ========================================================
-if (!isset($_SESSION['user_id'])) {
-    // যদি লগইন না করা থাকে, লগইন পেজে পাঠিয়ে দেবে
-    header("Location: login.php");
+declare(strict_types=1);
+
+require_once __DIR__ . '/auth_helper.php';
+authStartSession();
+
+if (empty($_SESSION['user_id'])) {
+    header('Location: login.php');
     exit;
 }
 
-// শুধু এডমিন এই পেজ দেখতে পারবে (টিচাররা পারবে না)
-if ($_SESSION['user_type'] !== 'admin') {
-    echo "<div style='color:red; text-align:center; margin-top:50px; font-size:20px;'>
-            🚫 Access Denied! You do not have permission to view this page.
-          </div>";
-    exit;
+if (($_SESSION['user_type'] ?? '') !== 'admin') {
+    http_response_code(403);
+    exit('Access Denied');
 }
-// ========================================================
 
-include 'header.php'; 
-include 'db_config.php'; 
+require_once __DIR__ . '/db_config.php';
 
-// ========================================================
-// 🔴 অটোমেটিক ডাটাবেস নাম ডিটেকশন (Localhost vs Live)
-// ========================================================
-$host_name = $_SERVER['HTTP_HOST'];
-$is_localhost = ($host_name == 'localhost' || $host_name == '127.0.0.1');
-$db_res = $is_localhost ? 'school_result_db' : 'mytkxyz1_school_result_db';
-// ========================================================
+$message = '';
 
-$message = "";
-
-// ১. টিচার অ্যাড বা এডিট করার লজিক
-if (isset($_POST['save_teacher'])) {
-    $id = $_POST['teacher_id'];
-    $full_name = trim($_POST['full_name']);
-    $username = trim($_POST['username']);
-    $password = trim($_POST['password']);
-    $role = 'teacher'; 
-    $status = 1; // Default Active
-
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     try {
-        if (empty($id)) {
-            // নতুন টিচার অ্যাড
-            $check = $pdo_result->prepare("SELECT * FROM $db_res.users WHERE username = ?");
-            $check->execute([$username]);
-            if ($check->rowCount() > 0) {
-                $message = "<div class='alert alert-danger'>এই ইউজারনেমটি ইতিমধ্যে ব্যবহার করা হয়েছে!</div>";
-            } else {
-                $sql = "INSERT INTO $db_res.users (full_name, username, password, role, status) VALUES (?, ?, ?, ?, ?)";
-                $stmt = $pdo_result->prepare($sql);
-                $stmt->execute([$full_name, $username, $password, $role, $status]);
-                $message = "<div class='alert alert-success'>সফলভাবে নতুন টিচার যুক্ত করা হয়েছে!</div>";
-            }
-        } else {
-            // টিচার আপডেট (এডিট)
-            $sql = "UPDATE $db_res.users SET full_name=?, username=?, password=? WHERE id=?";
-            $stmt = $pdo_result->prepare($sql);
-            $stmt->execute([$full_name, $username, $password, $id]);
-            $message = "<div class='alert alert-success'>টিচারের তথ্য আপডেট করা হয়েছে!</div>";
+        if (!authVerifyCsrf($_POST['csrf_token'] ?? null)) {
+            throw new RuntimeException('Security token invalid। Page reload করে আবার চেষ্টা করুন।');
         }
-    } catch (PDOException $e) {
-        $message = "<div class='alert alert-danger'>Error: " . $e->getMessage() . "</div>";
+
+        if (isset($_POST['save_teacher'])) {
+            $teacherId = (int) ($_POST['teacher_id'] ?? 0);
+            $fullName = trim((string) ($_POST['full_name'] ?? ''));
+            $username = trim((string) ($_POST['username'] ?? ''));
+            $email = strtolower(trim((string) ($_POST['email'] ?? '')));
+            $mobile = authNormalizeMobile((string) ($_POST['mobile'] ?? ''));
+            $password = (string) ($_POST['password'] ?? '');
+
+            if ($fullName === '') {
+                throw new RuntimeException('Full name লিখুন।');
+            }
+
+            if (!preg_match('/^[A-Za-z0-9._-]{3,50}$/', $username)) {
+                throw new RuntimeException('Login ID ৩–৫০ অক্ষরের হবে এবং শুধু letter, number, dot, underscore, hyphen ব্যবহার করুন।');
+            }
+
+            if ($email !== '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                throw new RuntimeException('সঠিক email লিখুন।');
+            }
+
+            if (!authValidMobile($mobile)) {
+                throw new RuntimeException('Mobile number ১০–১৫ digit হতে হবে।');
+            }
+
+            $check = $pdo_result->prepare(
+                'SELECT id FROM users
+                 WHERE id <> ?
+                   AND (username = ?
+                        OR (? <> "" AND email = ?)
+                        OR (? <> "" AND mobile = ?))
+                 LIMIT 1'
+            );
+            $check->execute([
+                $teacherId,
+                $username,
+                $email,
+                $email,
+                $mobile,
+                $mobile,
+            ]);
+
+            if ($check->fetch()) {
+                throw new RuntimeException('Login ID, Email অথবা Mobile অন্য account ব্যবহার করছে।');
+            }
+
+            if ($teacherId === 0) {
+                if (strlen($password) < 8) {
+                    throw new RuntimeException('নতুন teacher-এর password কমপক্ষে ৮ অক্ষরের হতে হবে।');
+                }
+
+                if (!preg_match('/[A-Za-z]/', $password) || !preg_match('/[0-9]/', $password)) {
+                    throw new RuntimeException('Password-এ অন্তত একটি letter ও একটি number দিন।');
+                }
+
+                $stmt = $pdo_result->prepare(
+                    "INSERT INTO users
+                     (full_name, username, email, mobile, password, password_changed_at, role, teacher_id, status)
+                     VALUES (?, ?, ?, ?, ?, NOW(), 'teacher', 0, 1)"
+                );
+                $stmt->execute([
+                    $fullName,
+                    $username,
+                    $email !== '' ? $email : null,
+                    $mobile !== '' ? $mobile : null,
+                    authHashPassword($password),
+                ]);
+
+                $message = '<div class="alert alert-success">নতুন teacher account তৈরি হয়েছে।</div>';
+            } else {
+                $existing = $pdo_result->prepare(
+                    "SELECT id FROM users WHERE id = ? AND role = 'teacher' LIMIT 1"
+                );
+                $existing->execute([$teacherId]);
+                if (!$existing->fetch()) {
+                    throw new RuntimeException('Teacher account পাওয়া যায়নি।');
+                }
+
+                if ($password !== '') {
+                    if (strlen($password) < 8) {
+                        throw new RuntimeException('নতুন password কমপক্ষে ৮ অক্ষরের হতে হবে।');
+                    }
+
+                    if (!preg_match('/[A-Za-z]/', $password) || !preg_match('/[0-9]/', $password)) {
+                        throw new RuntimeException('Password-এ অন্তত একটি letter ও একটি number দিন।');
+                    }
+
+                    $stmt = $pdo_result->prepare(
+                        'UPDATE users
+                         SET full_name = ?, username = ?, email = ?, mobile = ?,
+                             password = ?, password_changed_at = NOW()
+                         WHERE id = ? AND role = "teacher"'
+                    );
+                    $stmt->execute([
+                        $fullName,
+                        $username,
+                        $email !== '' ? $email : null,
+                        $mobile !== '' ? $mobile : null,
+                        authHashPassword($password),
+                        $teacherId,
+                    ]);
+                } else {
+                    $stmt = $pdo_result->prepare(
+                        'UPDATE users
+                         SET full_name = ?, username = ?, email = ?, mobile = ?
+                         WHERE id = ? AND role = "teacher"'
+                    );
+                    $stmt->execute([
+                        $fullName,
+                        $username,
+                        $email !== '' ? $email : null,
+                        $mobile !== '' ? $mobile : null,
+                        $teacherId,
+                    ]);
+                }
+
+                $message = '<div class="alert alert-success">Teacher information update হয়েছে।</div>';
+            }
+        } elseif (isset($_POST['toggle_status'])) {
+            $teacherId = (int) ($_POST['teacher_id'] ?? 0);
+            $status = (int) ($_POST['status'] ?? 0) === 1 ? 1 : 0;
+
+            $stmt = $pdo_result->prepare(
+                "UPDATE users SET status = ? WHERE id = ? AND role = 'teacher'"
+            );
+            $stmt->execute([$status, $teacherId]);
+            $message = '<div class="alert alert-info">Teacher status পরিবর্তন হয়েছে।</div>';
+        } elseif (isset($_POST['delete_teacher'])) {
+            $teacherId = (int) ($_POST['teacher_id'] ?? 0);
+
+            $assignmentCheck = $pdo_result->prepare(
+                'SELECT
+                    (SELECT COUNT(*) FROM class_teachers WHERE teacher_id = ?) +
+                    (SELECT COUNT(*) FROM subject_teachers WHERE teacher_id = ?) AS total_assignments'
+            );
+            $assignmentCheck->execute([$teacherId, $teacherId]);
+
+            if ((int) $assignmentCheck->fetchColumn() > 0) {
+                throw new RuntimeException('এই teacher-এর assignment আছে। আগে assignment delete করুন।');
+            }
+
+            $stmt = $pdo_result->prepare(
+                "DELETE FROM users WHERE id = ? AND role = 'teacher'"
+            );
+            $stmt->execute([$teacherId]);
+            $message = '<div class="alert alert-warning">Teacher account delete হয়েছে।</div>';
+        }
+    } catch (Throwable $e) {
+        $message = '<div class="alert alert-danger">' . authEscape($e->getMessage()) . '</div>';
     }
 }
 
-// ২. ডিলিট করার লজিক
-if (isset($_GET['delete_id'])) {
-    $del_id = $_GET['delete_id'];
-    try {
-        $stmt = $pdo_result->prepare("DELETE FROM $db_res.users WHERE id = ?");
-        $stmt->execute([$del_id]);
-        $message = "<div class='alert alert-warning'>টিচারকে ডিলিট করা হয়েছে!</div>";
-    } catch (PDOException $e) {
-        $message = "<div class='alert alert-danger'>Error: " . $e->getMessage() . "</div>";
-    }
-}
+$stmt = $pdo_result->query(
+    "SELECT id, full_name, username, email, mobile, status
+     FROM users
+     WHERE role = 'teacher'
+     ORDER BY id DESC"
+);
+$teachers = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-// ৩. স্ট্যাটাস পরিবর্তন (Active/Inactive)
-if (isset($_GET['status_id']) && isset($_GET['val'])) {
-    $sid = $_GET['status_id'];
-    $val = $_GET['val'];
-    try {
-        $stmt = $pdo_result->prepare("UPDATE $db_res.users SET status = ? WHERE id = ?");
-        $stmt->execute([$val, $sid]);
-        $message = "<div class='alert alert-info'>স্ট্যাটাস পরিবর্তন করা হয়েছে!</div>";
-    } catch (PDOException $e) {
-        $message = "<div class='alert alert-danger'>Error: " . $e->getMessage() . "</div>";
-    }
-}
-
-// ৪. টিচার লিস্ট আনা
-$teachers = [];
-try {
-    $stmt = $pdo_result->query("SELECT * FROM $db_res.users WHERE role = 'teacher' ORDER BY id DESC");
-    $teachers = $stmt->fetchAll(PDO::FETCH_ASSOC);
-} catch (PDOException $e) {
-    echo "Error: " . $e->getMessage();
-}
+require __DIR__ . '/header.php';
 ?>
 
 <div class="container mt-4 mb-5">
     <div class="d-flex justify-content-between align-items-center mb-3">
-        <h3 class="text-primary"><i class="fas fa-chalkboard-teacher"></i> টিচার ম্যানেজমেন্ট</h3>
-        <button class="btn btn-primary fw-bold" data-bs-toggle="modal" data-bs-target="#teacherModal" onclick="clearForm()">
-            <i class="fas fa-plus-circle"></i> নতুন টিচার
+        <h3 class="text-primary"><i class="fas fa-chalkboard-teacher me-2"></i>Teacher Management</h3>
+        <button class="btn btn-primary fw-bold" data-bs-toggle="modal" data-bs-target="#teacherModal" onclick="clearTeacherForm()">
+            <i class="fas fa-plus-circle me-1"></i> New Teacher
         </button>
     </div>
 
-    <?= $message ?>
+    <?php echo $message; ?>
 
     <div class="card shadow border-0">
         <div class="card-body">
+            <div class="mb-3">
+                <input type="search" id="teacherSearch" class="form-control"
+                       placeholder="Name, Login ID, Email অথবা Mobile দিয়ে search করুন">
+            </div>
+
             <div class="table-responsive">
-                <table class="table table-hover table-bordered align-middle text-center">
+                <table class="table table-hover table-bordered align-middle text-center" id="teacherTable">
                     <thead class="table-dark">
-                        <tr>
-                            <th>ID</th>
-                            <th>নাম (Full Name)</th>
-                            <th>ইউজারনেম</th>
-                            <th>পাসওয়ার্ড</th>
-                            <th>স্ট্যাটাস</th>
-                            <th>অ্যাকশন</th>
-                        </tr>
+                    <tr>
+                        <th>ID</th>
+                        <th>Full Name</th>
+                        <th>Login ID</th>
+                        <th>Email</th>
+                        <th>Mobile</th>
+                        <th>Status</th>
+                        <th>Action</th>
+                    </tr>
                     </thead>
                     <tbody>
-                        <?php if (empty($teachers)): ?>
-                            <tr><td colspan="6" class="text-danger fw-bold">কোনো টিচার পাওয়া যায়নি!</td></tr>
-                        <?php else: ?>
-                            <?php foreach ($teachers as $t): ?>
-                            <tr>
-                                <td><?= $t['id'] ?></td>
-                                <td class="fw-bold text-start ps-3"><?= htmlspecialchars($t['full_name'] ?? 'N/A') ?></td>
-                                <td><?= htmlspecialchars($t['username']) ?></td>
-                                <td><?= htmlspecialchars($t['password']) ?></td>
-                                <td>
-                                    <?php if ($t['status'] == 1): ?>
-                                        <a href="?status_id=<?= $t['id'] ?>&val=0" class="badge bg-success text-decoration-none">Active</a>
-                                    <?php else: ?>
-                                        <a href="?status_id=<?= $t['id'] ?>&val=1" class="badge bg-secondary text-decoration-none">Inactive</a>
-                                    <?php endif; ?>
-                                </td>
-                                <td>
-                                    <button class="btn btn-sm btn-info text-white" 
-                                            onclick="editTeacher(<?= $t['id'] ?>, '<?= $t['full_name'] ?>', '<?= $t['username'] ?>', '<?= $t['password'] ?>')">
-                                        <i class="fas fa-edit"></i>
+                    <?php if (!$teachers): ?>
+                        <tr><td colspan="7" class="text-danger fw-bold">কোনো teacher পাওয়া যায়নি।</td></tr>
+                    <?php endif; ?>
+
+                    <?php foreach ($teachers as $teacher): ?>
+                        <tr>
+                            <td><?php echo (int) $teacher['id']; ?></td>
+                            <td class="fw-bold text-start"><?php echo authEscape($teacher['full_name']); ?></td>
+                            <td><?php echo authEscape($teacher['username']); ?></td>
+                            <td><?php echo authEscape($teacher['email'] ?: '-'); ?></td>
+                            <td><?php echo authEscape($teacher['mobile'] ?: '-'); ?></td>
+                            <td>
+                                <form method="post" class="d-inline">
+                                    <input type="hidden" name="csrf_token" value="<?php echo authEscape(authCsrfToken()); ?>">
+                                    <input type="hidden" name="teacher_id" value="<?php echo (int) $teacher['id']; ?>">
+                                    <input type="hidden" name="status" value="<?php echo ((int) $teacher['status'] === 1) ? 0 : 1; ?>">
+                                    <button type="submit" name="toggle_status"
+                                            class="badge border-0 <?php echo ((int) $teacher['status'] === 1) ? 'bg-success' : 'bg-secondary'; ?>">
+                                        <?php echo ((int) $teacher['status'] === 1) ? 'Active' : 'Inactive'; ?>
                                     </button>
-                                    
-                                    <a href="?delete_id=<?= $t['id'] ?>" class="btn btn-sm btn-danger" onclick="return confirm('আপনি কি নিশ্চিত এই টিচারকে ডিলিট করতে চান?');">
+                                </form>
+                            </td>
+                            <td class="text-nowrap">
+                                <button class="btn btn-sm btn-info text-white"
+                                        data-id="<?php echo (int) $teacher['id']; ?>"
+                                        data-name="<?php echo authEscape($teacher['full_name']); ?>"
+                                        data-username="<?php echo authEscape($teacher['username']); ?>"
+                                        data-email="<?php echo authEscape($teacher['email']); ?>"
+                                        data-mobile="<?php echo authEscape($teacher['mobile']); ?>"
+                                        onclick="editTeacher(this)">
+                                    <i class="fas fa-edit"></i>
+                                </button>
+
+                                <form method="post" class="d-inline" onsubmit="return confirm('Teacher account delete করবেন?');">
+                                    <input type="hidden" name="csrf_token" value="<?php echo authEscape(authCsrfToken()); ?>">
+                                    <input type="hidden" name="teacher_id" value="<?php echo (int) $teacher['id']; ?>">
+                                    <button type="submit" name="delete_teacher" class="btn btn-sm btn-danger">
                                         <i class="fas fa-trash"></i>
-                                    </a>
-                                </td>
-                            </tr>
-                            <?php endforeach; ?>
-                        <?php endif; ?>
+                                    </button>
+                                </form>
+                            </td>
+                        </tr>
+                    <?php endforeach; ?>
                     </tbody>
                 </table>
             </div>
@@ -164,56 +270,84 @@ try {
 </div>
 
 <div class="modal fade" id="teacherModal" tabindex="-1" aria-hidden="true">
-    <div class="modal-dialog">
-        <form method="POST" class="modal-content">
+    <div class="modal-dialog modal-lg">
+        <form method="post" class="modal-content" autocomplete="off">
+            <input type="hidden" name="csrf_token" value="<?php echo authEscape(authCsrfToken()); ?>">
+            <input type="hidden" name="teacher_id" id="teacher_id">
+
             <div class="modal-header bg-primary text-white">
-                <h5 class="modal-title" id="modalTitle">নতুন টিচার যুক্ত করুন</h5>
+                <h5 class="modal-title" id="modalTitle">New Teacher</h5>
                 <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
             </div>
+
             <div class="modal-body">
-                <input type="hidden" name="teacher_id" id="teacher_id">
-                
-                <div class="mb-3">
-                    <label class="form-label fw-bold">পুরো নাম (Full Name)</label>
-                    <input type="text" name="full_name" id="full_name" class="form-control" required placeholder="Ex: Md. Rahim Islam">
-                </div>
-                
-                <div class="mb-3">
-                    <label class="form-label fw-bold">ইউজারনেম (Login ID)</label>
-                    <input type="text" name="username" id="username" class="form-control" required placeholder="Ex: rahim123">
-                </div>
-                
-                <div class="mb-3">
-                    <label class="form-label fw-bold">পাসওয়ার্ড</label>
-                    <input type="text" name="password" id="password" class="form-control" required placeholder="Ex: 123456">
+                <div class="row g-3">
+                    <div class="col-md-6">
+                        <label class="form-label fw-bold">Full Name</label>
+                        <input type="text" name="full_name" id="full_name" class="form-control" maxlength="100" required>
+                    </div>
+
+                    <div class="col-md-6">
+                        <label class="form-label fw-bold">Login ID / Username</label>
+                        <input type="text" name="username" id="username" class="form-control" maxlength="50" required>
+                    </div>
+
+                    <div class="col-md-6">
+                        <label class="form-label fw-bold">Email</label>
+                        <input type="email" name="email" id="email" class="form-control" maxlength="190">
+                    </div>
+
+                    <div class="col-md-6">
+                        <label class="form-label fw-bold">Mobile</label>
+                        <input type="text" name="mobile" id="mobile" class="form-control" maxlength="20">
+                    </div>
+
+                    <div class="col-12">
+                        <label class="form-label fw-bold">Password</label>
+                        <input type="password" name="password" id="password" class="form-control" minlength="8" autocomplete="new-password">
+                        <small id="passwordHelp" class="text-muted">New teacher-এর জন্য password required। Edit করলে blank রাখলে password পরিবর্তন হবে না।</small>
+                    </div>
                 </div>
             </div>
+
             <div class="modal-footer">
-                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">বন্ধ করুন</button>
-                <button type="submit" name="save_teacher" class="btn btn-success fw-bold">সেভ করুন</button>
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+                <button type="submit" name="save_teacher" class="btn btn-success fw-bold">Save</button>
             </div>
         </form>
     </div>
 </div>
 
 <script>
-    function editTeacher(id, name, user, pass) {
-        document.getElementById('teacher_id').value = id;
-        document.getElementById('full_name').value = name;
-        document.getElementById('username').value = user;
-        document.getElementById('password').value = pass;
-        
-        document.getElementById('modalTitle').innerText = "টিচারের তথ্য আপডেট করুন";
-        new bootstrap.Modal(document.getElementById('teacherModal')).show();
-    }
+function clearTeacherForm() {
+    document.getElementById('teacher_id').value = '';
+    document.getElementById('full_name').value = '';
+    document.getElementById('username').value = '';
+    document.getElementById('email').value = '';
+    document.getElementById('mobile').value = '';
+    document.getElementById('password').value = '';
+    document.getElementById('password').required = true;
+    document.getElementById('modalTitle').textContent = 'New Teacher';
+}
 
-    function clearForm() {
-        document.getElementById('teacher_id').value = "";
-        document.getElementById('full_name').value = "";
-        document.getElementById('username').value = "";
-        document.getElementById('password').value = "";
-        document.getElementById('modalTitle').innerText = "নতুন টিচার যুক্ত করুন";
-    }
+function editTeacher(button) {
+    document.getElementById('teacher_id').value = button.dataset.id || '';
+    document.getElementById('full_name').value = button.dataset.name || '';
+    document.getElementById('username').value = button.dataset.username || '';
+    document.getElementById('email').value = button.dataset.email || '';
+    document.getElementById('mobile').value = button.dataset.mobile || '';
+    document.getElementById('password').value = '';
+    document.getElementById('password').required = false;
+    document.getElementById('modalTitle').textContent = 'Edit Teacher';
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('teacherModal')).show();
+}
+
+document.getElementById('teacherSearch').addEventListener('input', function () {
+    const query = this.value.toLowerCase().trim();
+    document.querySelectorAll('#teacherTable tbody tr').forEach(function (row) {
+        row.style.display = row.textContent.toLowerCase().includes(query) ? '' : 'none';
+    });
+});
 </script>
 
-<?php include 'footer.php'; ?>
+<?php require __DIR__ . '/footer.php'; ?>

@@ -123,7 +123,6 @@ require 'header_admin.php';
       </button>
       <div class="submenu">
         <a href="manage_students.php">Manage Students</a>
-         <a href="add_student.php">Add New Students</a>
         <a href="upload.php">Excel Import</a>
       </div>
 

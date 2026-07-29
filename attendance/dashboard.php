@@ -10,19 +10,19 @@ if (!isset($_SESSION['user_id'])) {
 $page_title = 'ড্যাশবোর্ড'; 
 require '../header.php';
 
-// --- ২. ডাটাবেস কানেকশন চেক (আপনার স্ক্রিনশট অনুযায়ী পোর্ট ৩৩০৭ বা ৩৩০৬) ---
+// --- ২. ডাটাবেস কানেকশন ---
 if (!isset($pdo_att)) {
     try {
         $pdo_att = new PDO("mysql:host=localhost;dbname=attendance;charset=utf8mb4", "root", "");
         $pdo_att->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
     } catch (PDOException $e) {
-        $pdo_att = $pdo; // config.php এর ডিফল্ট কানেকশন
+        $pdo_att = $pdo; 
     }
 }
 
 $today_date = date('Y-m-d');
 
-// ক্লাস, সেকশন এবং টিচারের নাম আনা (class_section টেবিল থেকে)
+// ক্লাস, সেকশন এবং টিচারের নাম আনা
 $sql_sections = "SELECT cs.class_name, cs.section_name, u.username as teacher_name 
                  FROM class_section cs
                  LEFT JOIN users u ON cs.class_teacher = u.id 
@@ -30,7 +30,7 @@ $sql_sections = "SELECT cs.class_name, cs.section_name, u.username as teacher_na
 $stmt_sec = $pdo_att->query($sql_sections);
 $all_sections = $stmt_sec->fetchAll(PDO::FETCH_ASSOC);
 
-// আজকের হাজিরা সামারি (Case Insensitive Matching নিশ্চিত করা হয়েছে)
+// আজকের হাজিরা সামারি
 $sql_summary = "SELECT UPPER(TRIM(s.class)) as class_key, UPPER(TRIM(s.section)) as section_key, 
                 SUM(CASE WHEN LOWER(TRIM(a.status)) = 'present' THEN 1 ELSE 0 END) as present,
                 SUM(CASE WHEN LOWER(TRIM(a.status)) = 'absent' THEN 1 ELSE 0 END) as absent
@@ -47,11 +47,17 @@ try {
     $summary_data = [];
 }
 
-// ডাটা অ্যারেতে সাজানো (ম্যাচিং সহজ করার জন্য)
 $section_stats = [];
+// সর্বমোট হিসাবের জন্য ভেরিয়েবল
+$grand_total_present = 0;
+$grand_total_absent = 0;
+
 foreach ($summary_data as $row) {
     $key = $row['class_key'] . '_' . $row['section_key'];
     $section_stats[$key] = $row;
+    // টোটাল যোগ করা
+    $grand_total_present += $row['present'];
+    $grand_total_absent += $row['absent'];
 }
 ?>
 
@@ -60,6 +66,7 @@ foreach ($summary_data as $row) {
     .menu-card:hover { transform: translateY(-5px); opacity: 0.9; }
     .card-title { font-size: 1.1rem; font-weight: bold; margin-bottom: 5px; }
     .card-text { font-size: 0.8rem; opacity: 0.9; }
+    .table-total { background-color: #f8f9fa; border-top: 2px solid #dee2e6; }
 </style>
 
 <h2 class="mb-4 fw-bold">ড্যাশবোর্ড</h2>
@@ -113,10 +120,8 @@ foreach ($summary_data as $row) {
                     <?php if(!empty($all_sections)): ?>
                         <?php foreach ($all_sections as $row): ?>
                             <?php 
-                                // সেকশন নাম ছোট হাতের বা বড় হাতের যাই হোক, UPPERCASE এ কনভার্ট করে চেক করা হচ্ছে
                                 $cls_name = trim($row['class_name']);
                                 $sec_name = trim($row['section_name']);
-                                
                                 $key = strtoupper($cls_name) . '_' . strtoupper($sec_name);
                                 $has_data = isset($section_stats[$key]);
                                 
@@ -147,6 +152,14 @@ foreach ($summary_data as $row) {
                         <?php endforeach; ?>
                     <?php endif; ?>
                 </tbody>
+                <tfoot class="table-total">
+                    <tr class="bg-dark text-white">
+                        <td colspan="4" class="text-end fw-bold fs-5">সর্বমোট (Total):</td>
+                        <td class="fw-bold fs-4 text-warning"><?php echo $grand_total_present; ?></td>
+                        <td class="fw-bold fs-4 text-warning"><?php echo $grand_total_absent; ?></td>
+                        <td></td>
+                    </tr>
+                </tfoot>
             </table>
         </div>
     </div>

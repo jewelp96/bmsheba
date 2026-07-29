@@ -50,6 +50,225 @@ function getMarkValue($row, $keys) {
     return 0;
 }
 
+function showMark($value) {
+    if ((float)$value === -1.0) {
+        return '<span style="color:red; font-weight:bold;">A</span>';
+    }
+    if ($value === '' || (float)$value === 0.0) return '-';
+    return (string)round((float)$value);
+}
+
+function calculationMark($value) {
+    return ((float)$value === -1.0) ? 0.0 : (float)$value;
+}
+
+function hasAbsentMark($row) {
+    if (!is_array($row)) return false;
+
+    foreach (['written_mark', 'mcq_mark', 'practical_mark'] as $key) {
+        if (isset($row[$key]) && (float)$row[$key] === -1.0) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function normalizeSubjectName($name) {
+    $name = strtolower(trim((string)$name));
+    $name = str_replace(['&', '_'], [' and ', ' '], $name);
+    $name = preg_replace('/\s+/', ' ', $name);
+    return $name;
+}
+
+function subjectContainsAny($name, array $keywords) {
+    $name = normalizeSubjectName($name);
+    foreach ($keywords as $keyword) {
+        if (strpos($name, strtolower($keyword)) !== false) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function detectSeniorStudentGroup($pdo_result, $db_res, $student, $exam_id) {
+    $subjectNames = [];
+
+    try {
+        $stmt = $pdo_result->prepare("
+            SELECT s.subject_name
+            FROM {$db_res}.marks m
+            INNER JOIN {$db_res}.subjects s ON m.subject_id = s.id
+            WHERE m.student_id = ? AND m.exam_id = ?
+        ");
+        $stmt->execute([$student['id'], $exam_id]);
+        $subjectNames = $stmt->fetchAll(PDO::FETCH_COLUMN);
+    } catch (Exception $e) {
+        $subjectNames = [];
+    }
+
+    if (!empty($student['optional_subject_id'])) {
+        try {
+            $optStmt = $pdo_result->prepare("SELECT subject_name FROM {$db_res}.subjects WHERE id = ? LIMIT 1");
+            $optStmt->execute([(int)$student['optional_subject_id']]);
+            $optName = $optStmt->fetchColumn();
+            if ($optName) {
+                $subjectNames[] = $optName;
+            }
+        } catch (Exception $e) {
+        }
+    }
+
+    $scienceIndicators  = ['physics', 'chemistry', 'biology', 'higher math'];
+    $commerceIndicators = ['accounting', 'finance', 'banking', 'entrepreneurship'];
+    $artsIndicators     = ['history', 'civics', 'geography'];
+
+    foreach ($subjectNames as $subjectName) {
+        if (subjectContainsAny($subjectName, $scienceIndicators)) {
+            return 'Science';
+        }
+    }
+
+    foreach ($subjectNames as $subjectName) {
+        if (subjectContainsAny($subjectName, $commerceIndicators)) {
+            return 'Commerce';
+        }
+    }
+
+    foreach ($subjectNames as $subjectName) {
+        if (subjectContainsAny($subjectName, $artsIndicators)) {
+            return 'Arts';
+        }
+    }
+
+    return 'Common';
+}
+
+function shouldShowSeniorSubject($subjectName, $studentGroup) {
+    $studentGroup = (string)$studentGroup;
+    $normalized = normalizeSubjectName($subjectName);
+
+    $is_common = false;
+
+    if (subjectContainsAny($normalized, [
+        'bangla-i', 'bangla-ii', 'bangla-1', 'bangla-2', 'bangla 1', 'bangla 2',
+        'bangla-1st', 'bangla-2nd', 'bangla 1st', 'bangla 2nd',
+        'english-i', 'english-ii', 'english-1', 'english-2', 'english 1', 'english 2',
+        'english-1st', 'english-2nd', 'english 1st', 'english 2nd',
+        'ict', 'information and communication technology',
+        'religion', 'islam', 'hindu', 'buddhist', 'christian',
+        'physical education', 'physical education and health',
+        'career education'
+    ])) {
+        $is_common = true;
+    }
+
+    if (in_array($normalized, ['math', 'mathematics'], true)) {
+        $is_common = true;
+    }
+
+    if ($is_common) {
+        return true;
+    }
+
+    $scienceOnly = [
+        'bgs',
+        'bangladesh and global',
+        'bangladesh and global studies',
+        'physics',
+        'chemistry',
+        'biology',
+        'higher math'
+    ];
+
+    $commerceOnly = [
+        'science',
+        'general science',
+        'accounting',
+        'finance',
+        'banking',
+        'entrepreneurship',
+        'agri',
+        'agriculture'
+    ];
+
+    $artsOnly = [
+        'science',
+        'general science',
+        'civics',
+        'geography',
+        'history',
+        'agri',
+        'agriculture'
+    ];
+
+    if ($studentGroup === 'Science') {
+        return subjectContainsAny($subjectName, $scienceOnly);
+    }
+
+    if ($studentGroup === 'Commerce') {
+        return subjectContainsAny($subjectName, $commerceOnly);
+    }
+
+    if ($studentGroup === 'Arts') {
+        return subjectContainsAny($subjectName, $artsOnly);
+    }
+
+    // Group detect না হলে শুধু common subject দেখাবে
+    return false;
+}
+
+function getSeniorGroupDisplayName($studentGroup) {
+    if ($studentGroup === 'Commerce') {
+        return 'B.S';
+    }
+
+    if ($studentGroup === 'Arts') {
+        return 'Humanities';
+    }
+
+    if ($studentGroup === 'Science') {
+        return 'Science';
+    }
+
+    return $studentGroup;
+}
+
+function getResultComment($isFail, $gpa) {
+    if ($isFail) {
+        return 'Needs Improvement';
+    }
+
+    if ($gpa >= 5.00) return 'Outstanding';
+    if ($gpa >= 4.00) return 'Excellent';
+    if ($gpa >= 3.50) return 'Very Good';
+    if ($gpa >= 3.00) return 'Good';
+    if ($gpa >= 2.00) return 'Satisfactory';
+
+    return 'Needs Improvement';
+}
+
+function ordinalPosition($number) {
+    $number = (int)$number;
+
+    if ($number <= 0) {
+        return '-';
+    }
+
+    $lastTwo = $number % 100;
+
+    if ($lastTwo >= 11 && $lastTwo <= 13) {
+        return $number . 'th';
+    }
+
+    switch ($number % 10) {
+        case 1: return $number . 'st';
+        case 2: return $number . 'nd';
+        case 3: return $number . 'rd';
+        default: return $number . 'th';
+    }
+}
+
 // 🟢 STRICT PASS CHECK FUNCTION
 function checkSubjectPass($wr, $wr_pass, $mcq, $mcq_pass, $prac, $prac_pass, $is_combined) {
     if ($is_combined == 1) {
@@ -77,18 +296,35 @@ function getAttendance($pdo, $db_att, $sid, $cls) {
     }
 }
 
-// ছাত্র খোঁজা
-$sql = "SELECT * FROM $db_att.students WHERE TRIM(class) = ? AND TRIM(section) = ?";
-$params = [$class_name, $section_name];
-if(!empty($roll_number)) { $sql .= " AND roll_number = ?"; $params[] = $roll_number; }
-$sql .= " ORDER BY roll_number ASC";
+// Position হিসাবের জন্য একই class/section-এর সব ছাত্র load হবে।
+$sql = "SELECT *
+        FROM $db_att.students
+        WHERE TRIM(class) = ? AND TRIM(section) = ?
+        ORDER BY CAST(roll_number AS UNSIGNED) ASC, roll_number ASC";
 
 $stmt = $pdo_att->prepare($sql);
-$stmt->execute($params);
-$students = $stmt->fetchAll(PDO::FETCH_ASSOC);
+$stmt->execute([$class_name, $section_name]);
+$all_students = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-if(empty($students)) { 
-    die("<h2 style='text-align:center; color:red; margin-top:50px;'>No Student Found!<br><small>Class: $class_name, Section: $section_name</small></h2>"); 
+if(empty($all_students)) {
+    die("<h2 style='text-align:center; color:red; margin-top:50px;'>No Student Found!<br><small>Class: $class_name, Section: $section_name</small></h2>");
+}
+
+// Single marksheet হলে শুধু selected roll render হবে,
+// কিন্তু Position হিসাব সব ছাত্র ধরে হবে।
+if($roll_number !== '') {
+    $students = array_values(array_filter(
+        $all_students,
+        function($student) use ($roll_number) {
+            return trim((string)$student['roll_number']) === trim((string)$roll_number);
+        }
+    ));
+} else {
+    $students = $all_students;
+}
+
+if(empty($students)) {
+    die("<h2 style='text-align:center; color:red; margin-top:50px;'>Selected Roll Not Found!</h2>");
 }
 
 // সাবজেক্ট লোড
@@ -113,6 +349,21 @@ usort($subjects, function($a, $b) {
         'ict' => 6,
         'religion' => 7, 'islam' => 7, 'hindu' => 7,
         'bgs' => 8, 'bangladesh' => 8, 'science' => 8,
+
+        // Commerce subject order
+        'accounting' => 20,
+        'businessentrepreneurship' => 21,
+        'entrepreneurship' => 21,
+        'financeandbanking' => 22,
+        'financebanking' => 22,
+        'finance' => 22,
+        'banking' => 22,
+
+        // Agri Studies Finance & Banking-এর পর
+        'agristudies' => 23,
+        'agriculture' => 23,
+        'agri' => 23,
+
         'physical' => 90, 
         'career' => 91
     ];
@@ -132,54 +383,235 @@ usort($subjects, function($a, $b) {
 <head>
     <title>Academic Transcript</title>
     <style>
-        body { background: #525659; font-family: 'Times New Roman', serif; margin: 0; padding: 10px; }
-        
-        .page-container { 
-            width: 210mm; min-height: 297mm; padding: 8mm 10mm; margin: auto; background: white; 
-            border: 1px solid #ddd; position: relative; box-sizing: border-box;
-            display: flex; flex-direction: column; justify-content: space-between; 
-        }
-        
-        @media print {
-            @page { size: A4 portrait; margin: 0.2cm; }
-            body { background: white; margin: 0; padding: 0; -webkit-print-color-adjust: exact; }
-            .no-print { display: none !important; }
-            .page-container { width: 100% !important; height: 100vh; border: none !important; margin: 0 !important; padding: 5mm !important; page-break-after: always; }
-            th, .head-dark { background-color: white !important; color: black !important; border: 1px solid black !important; font-weight: bold !important; }
-            .bg-gray { background-color: transparent !important; }
+
+        * { box-sizing: border-box; }
+        body {
+            background: #4f5458;
+            font-family: "Times New Roman", Georgia, serif;
+            margin: 0;
+            padding: 12px;
+            color: #111;
         }
 
-        .header-table { width: 100%; border-collapse: collapse; border: none; margin-bottom: 5px; }
-        .header-table td { border: none; vertical-align: top; }
-        h1 { font-size: 28px; margin: 0; text-transform: uppercase; color: #000; letter-spacing: 1px; font-weight: 900; }
-        h4 { font-size: 16px; margin: 3px 0; }
-        .badge { background: #000; color: #fff; padding: 5px 15px; border-radius: 5px; font-size: 13px; font-weight: bold; display: inline-block; margin-top: 3px; }
-        @media print { .badge { border: 1px solid black; background: white !important; color: black !important; } }
-        .info-box { width: 100%; margin: 8px 0; font-size: 13px; border-collapse: collapse; }
-        .info-box td { padding: 3px; }
-        
-        .marks-table { width: 100%; border-collapse: collapse; margin-top: 2px; font-size: 12px; text-align: center; }
-        .marks-table th { border: 1px solid #000; padding: 4px 2px; font-size: 13px; background: #343a40; color: white; }
-        .marks-table td { border: 1px solid #000; padding: 4px 2px; font-weight: 500; }
-        
-        .merged-cell { vertical-align: middle !important; background-color: #fff; } 
+        .page-container {
+            width: 210mm;
+            height: 296mm;
+            margin: 0 auto 12px;
+            padding: 6mm 7mm 5mm;
+            background: #fff;
+            border: 1.2mm double #1f2933;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            page-break-after: always;
+        }
 
+        .content-area { flex: 1 1 auto; min-height: 0; }
+        .bottom-area { margin-top: auto; padding-top: 10mm; }
+
+        .top-header {
+            display: grid;
+            grid-template-columns: 18% 56% 26%;
+            align-items: start;
+            gap: 3mm;
+            border-bottom: 1.5px solid #111;
+            padding-bottom: 3mm;
+        }
+
+        .logo-box { text-align: center; padding-top: 2mm; }
+        .logo-box img { width: 25mm; height: 25mm; object-fit: contain; }
+
+        .school-box { text-align: center; padding-top: 1mm; }
+        .school-name {
+            font-size: 23px;
+            font-weight: 900;
+            letter-spacing: .35px;
+            text-transform: uppercase;
+            line-height: 1.05;
+            white-space: nowrap;
+        }
+        .school-address { margin: 2px 0 0; font-size: 12px; font-weight: 700; }
+        .transcript-title {
+            margin: 4px 0 2px;
+            font-size: 15px;
+            font-weight: 900;
+            letter-spacing: .8px;
+            text-decoration: underline;
+        }
+        .exam-badge {
+            display: inline-block;
+            margin-top: 2px;
+            padding: 3px 14px;
+            border: 1.5px solid #111;
+            border-radius: 4px;
+            font-size: 12px;
+            font-weight: 900;
+            letter-spacing: .3px;
+        }
+
+        .grade-card { border: 1.2px solid #111; }
+        .grade-title {
+            background: #263746;
+            color: #fff;
+            text-align: center;
+            font-size: 10px;
+            font-weight: 900;
+            letter-spacing: .5px;
+            padding: 3px 2px;
+        }
+        .grade-table { width: 100%; border-collapse: collapse; font-size: 8.7px; text-align: center; }
+        .grade-table th, .grade-table td { border: .7px solid #333; padding: 1.5px 1px; font-weight: 700; }
+        .grade-table th { background: #e9eef2; font-weight: 900; }
+
+        .student-info {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 4mm;
+            font-size: 13px;
+            font-weight: 700;
+        }
+        .student-info td { padding: 3px 4px; vertical-align: middle; }
+        .student-info .label { width: 13%; font-weight: 900; }
+        .student-info .value { width: 37%; font-weight: 800; }
+        .student-info .right-label { width: 13%; text-align: right; font-weight: 900; }
+        .student-info .right-value { width: 37%; text-align: center; font-weight: 800; }
+        .roll-value { padding: 3px 8px !important; font-weight: 900; }
+
+        .marks-zone.space-large { margin-top: 14mm; }
+        .marks-zone.space-medium { margin-top: 9mm; }
+        .marks-zone.space-small { margin-top: 5mm; }
+
+        .marks-table {
+            width: 100%;
+            border-collapse: collapse;
+            text-align: center;
+            font-size: 11.5px;
+        }
+        .marks-table th {
+            border: 1px solid #111;
+            background: #263746;
+            color: #fff;
+            padding: 5px 2px;
+            font-size: 12.5px;
+            font-weight: 900;
+        }
+        .marks-table td {
+            border: 1px solid #111;
+            padding: 4px 3px;
+            font-weight: 700;
+            line-height: 1.08;
+        }
+        .marks-table tbody tr:nth-child(even) td { background: #f7f9fa; }
+        .marks-table tfoot td {
+            background: #e8edf1 !important;
+            font-size: 14px;
+            font-weight: 900;
+            padding: 5px 3px;
+        }
         .text-start { text-align: left !important; padding-left: 8px !important; }
-        .signatures { display: flex; justify-content: space-between; margin-top: 20px; margin-bottom: 0px; }
-        .signatures div { width: 28%; text-align: center; border-top: 1px solid #000; padding-top: 5px; font-weight: bold; font-size: 13px; }
-        .footer { text-align: center; font-size: 10px; margin-top: 5px; color: #555; }
-        .head-dark { background: #343a40; color: white; }
+        .merged-cell { vertical-align: middle !important; background: #fff !important; }
+        .optional-note { font-size: 10.5px; font-weight: 700; color: #333; line-height: 1.15; }
+        .absent-mark { color: #b00020; font-weight: 900; }
+        .gpa-placeholder { color: #777; }
+
+        .result-summary {
+            display: grid;
+            grid-template-columns: 28% 72%;
+            margin-top: 4mm;
+            border: 1.2px solid #111;
+            font-size: 12.5px;
+            font-weight: 800;
+        }
+        .result-summary-item {
+            display: grid;
+            grid-template-columns: 42% 58%;
+            min-height: 10mm;
+            align-items: stretch;
+        }
+        .result-summary-item + .result-summary-item {
+            border-left: 1.2px solid #111;
+        }
+        .result-summary-label {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: #e8edf1;
+            border-right: 1.2px solid #111;
+            font-weight: 900;
+        }
+        .result-summary-value {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 3px 6px;
+            font-weight: 900;
+        }
+        .result-summary-comment .result-summary-value {
+            justify-content: flex-start;
+            padding-left: 10px;
+        }
+
+        .signatures {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-end;
+            padding: 0 7mm;
+        }
+        .signature-box {
+            width: 27%;
+            text-align: center;
+            border-top: 1.2px solid #111;
+            padding-top: 4px;
+            font-size: 13px;
+            font-weight: 900;
+        }
+        .footer {
+            text-align: center;
+            font-size: 9px;
+            font-weight: 700;
+            color: #555;
+            margin-top: 4mm;
+        }
+
+        .no-print { text-align: center; margin-bottom: 12px; }
+        .print-btn {
+            background: #f3b700;
+            border: none;
+            padding: 10px 24px;
+            border-radius: 5px;
+            font-size: 16px;
+            font-weight: 900;
+            cursor: pointer;
+        }
+
+        @media print {
+            @page { size: A4 portrait; margin: 0; }
+            body {
+                background: #fff;
+                margin: 0;
+                padding: 0;
+                -webkit-print-color-adjust: exact;
+                print-color-adjust: exact;
+            }
+            .no-print { display: none !important; }
+            .page-container {
+                width: 210mm;
+                height: 296mm;
+                margin: 0;
+                border: 1.2mm double #111;
+                page-break-after: always;
+            }
+        }
     </style>
 </head>
 <body>
 
-<div class="no-print" style="text-align: center; margin-bottom: 20px;">
-    <button onclick="window.print()" style="background: #ffc107; border: none; padding: 10px 25px; font-size: 18px; font-weight: bold; cursor: pointer; border-radius: 5px;">
-        🖨️ Print All (Total: <?= count($students) ?>)
-    </button>
-</div>
+<div class="no-print"><button class="print-btn" onclick="window.print()">🖨 Print All (Total: <?= count($students) ?>)</button></div>
 
-<?php foreach($students as $student): 
+<?php
+$student_result_pages = [];
+
+foreach($all_students as $student) {
     $att = getAttendance($pdo_att, $db_att, $student['id'], $student['class']);
     $q_ex = $pdo_result->prepare("SELECT exam_name, session_year FROM $db_res.exams WHERE id=?");
     $q_ex->execute([$exam_id]);
@@ -190,21 +622,7 @@ usort($subjects, function($a, $b) {
     $is_senior = ($class_num == 9 || $class_num == 10); 
 
     // --- SMART GROUP DETECTION ---
-    $stu_group = 'Common';
-    $chk_com = $pdo_result->prepare("SELECT COUNT(*) FROM $db_res.marks m JOIN $db_res.subjects s ON m.subject_id = s.id WHERE m.student_id = ? AND m.exam_id = ? AND (s.subject_name LIKE '%Accounting%' OR s.subject_name LIKE '%Finance%') AND (m.written_mark > 0 OR m.mcq_mark > 0)");
-    $chk_com->execute([$student['id'], $exam_id]);
-    if($chk_com->fetchColumn() > 0) {
-        $stu_group = 'Commerce';
-    } else {
-        $chk_sci = $pdo_result->prepare("SELECT COUNT(*) FROM $db_res.marks m JOIN $db_res.subjects s ON m.subject_id = s.id WHERE m.student_id = ? AND m.exam_id = ? AND (s.subject_name LIKE '%Physics%' OR s.subject_name LIKE '%Chemistry%') AND (m.written_mark > 0 OR m.mcq_mark > 0)");
-        $chk_sci->execute([$student['id'], $exam_id]);
-        if($chk_sci->fetchColumn() > 0) $stu_group = 'Science';
-        else {
-            $chk_arts = $pdo_result->prepare("SELECT COUNT(*) FROM $db_res.marks m JOIN $db_res.subjects s ON m.subject_id = s.id WHERE m.student_id = ? AND m.exam_id = ? AND (s.subject_name LIKE '%History%' OR s.subject_name LIKE '%Civics%') AND (m.written_mark > 0 OR m.mcq_mark > 0)");
-            $chk_arts->execute([$student['id'], $exam_id]);
-            if($chk_arts->fetchColumn() > 0) $stu_group = 'Arts';
-        }
-    }
+    $stu_group = detectSeniorStudentGroup($pdo_result, $db_res, $student, $exam_id);
 
     // --- VARIABLES ---
     $rows = []; 
@@ -212,29 +630,17 @@ usort($subjects, function($a, $b) {
     $total_gpa_sum = 0;        
     $main_sub_count = 0;       
     $is_fail = false;          
-    $optional_bonus_mark = 0;  
-    $optional_bonus_gp = 0;    
+    $optional_bonus_mark = 0;
+    $optional_bonus_gp = 0;
+    $has_optional_subject = false;
     $processed_ids = [];
 
     foreach($subjects as $sub) {
         if(in_array($sub['id'], $processed_ids)) continue;
 
         // --- SUBJECT FILTERING ---
-        $sub_name_clean = strtolower($sub['subject_name']);
-        if($stu_group == 'Science') {
-            if($sub_name_clean == 'science' || $sub_name_clean == 'general science') continue; 
-            if(strpos($sub_name_clean, 'accounting')!==false || strpos($sub_name_clean, 'finance')!==false || strpos($sub_name_clean, 'banking')!==false || strpos($sub_name_clean, 'entrepreneurship')!==false) continue;
-            if(strpos($sub_name_clean, 'history')!==false || strpos($sub_name_clean, 'civics')!==false || strpos($sub_name_clean, 'geography')!==false || strpos($sub_name_clean, 'agri')!==false) continue;
-        }
-        if($stu_group == 'Commerce') {
-            if(strpos($sub_name_clean, 'bgs') !== false || strpos($sub_name_clean, 'bangladesh and global') !== false) continue;
-            if(strpos($sub_name_clean, 'physics')!==false || strpos($sub_name_clean, 'chemistry')!==false || strpos($sub_name_clean, 'biology')!==false || strpos($sub_name_clean, 'higher math')!==false) continue;
-            if(strpos($sub_name_clean, 'history')!==false || strpos($sub_name_clean, 'civics')!==false || strpos($sub_name_clean, 'geography')!==false) continue;
-        }
-        if($stu_group == 'Arts') {
-            if(strpos($sub_name_clean, 'bgs') !== false || strpos($sub_name_clean, 'bangladesh and global') !== false) continue;
-            if(strpos($sub_name_clean, 'physics')!==false || strpos($sub_name_clean, 'chemistry')!==false || strpos($sub_name_clean, 'biology')!==false || strpos($sub_name_clean, 'higher math')!==false) continue;
-            if(strpos($sub_name_clean, 'accounting')!==false || strpos($sub_name_clean, 'finance')!==false || strpos($sub_name_clean, 'banking')!==false || strpos($sub_name_clean, 'entrepreneurship')!==false) continue;
+        if ($is_senior && !shouldShowSeniorSubject($sub['subject_name'], $stu_group)) {
+            continue;
         }
 
         // Fetch Marks
@@ -251,8 +657,10 @@ usort($subjects, function($a, $b) {
 
         $wr = getMarkValue($m, ['written_mark']); $mcq = getMarkValue($m, ['mcq_mark']); $prac = getMarkValue($m, ['practical_mark']);
         
+        $has_absent = hasAbsentMark($m);
+
         if($is_senior) {
-            $total = $wr + $mcq + $prac;
+            $total = calculationMark($wr) + calculationMark($mcq) + calculationMark($prac);
         } else {
             $wr_p = getMarkValue($m_prev, ['written_mark']); $mcq_p = getMarkValue($m_prev, ['mcq_mark']);
             $avg_wr = $result_type == 'grand_final' ? round(($wr + $wr_p)/2) : $wr;
@@ -277,10 +685,11 @@ usort($subjects, function($a, $b) {
                     $wr2 = getMarkValue($m_p, ['written_mark']); $mcq2 = getMarkValue($m_p, ['mcq_mark']); $prac2 = getMarkValue($m_p, ['practical_mark']);
                     
                     if($is_senior) {
-                        $total2 = $wr2 + $mcq2 + $prac2;
+                        $total2 = calculationMark($wr2) + calculationMark($mcq2) + calculationMark($prac2);
                         $partner = [
                             'name'=>$s2['subject_name'], 'fm'=>$s2['full_mark'], 
-                            'wr'=>$wr2, 'mcq'=>$mcq2, 'prac'=>$prac2, 'total'=>$total2
+                            'wr'=>$wr2, 'mcq'=>$mcq2, 'prac'=>$prac2, 'total'=>$total2,
+                            'has_absent'=>hasAbsentMark($m_p)
                         ];
                     } else {
                         $total2 = $wr2 + $mcq2 + $prac2;
@@ -300,14 +709,40 @@ usort($subjects, function($a, $b) {
             $is_extra_subject = true;
         }
         $is_optional = false;
-        if(!$is_extra_subject) { 
-            if(isset($student['optional_subject_id']) && $student['optional_subject_id'] == $sub['id']) {
+        if(!$is_extra_subject) {
+            $student_optional_id = isset($student['optional_subject_id'])
+                ? (int) $student['optional_subject_id']
+                : 0;
+
+            // Admin panel থেকে যেটি optional হিসেবে সেট করা হয়েছে, সেটিই প্রথম অগ্রাধিকার।
+            if($student_optional_id > 0 && $student_optional_id === (int) $sub['id']) {
                 $is_optional = true;
-            } elseif($stu_group != 'Science' && (stripos($sub['subject_name'], 'Agri') !== false || stripos($sub['subject_name'], 'Agriculture') !== false)) {
-                $is_optional = true;
-            } elseif($stu_group == 'Science' && stripos($sub['subject_name'], 'Higher Math') !== false) {
-               // Logic
             }
+            // Subject name-এ Optional/Opt লেখা থাকলেও optional হিসেবে ধরবে।
+            elseif(
+                stripos($sub['subject_name'], 'Optional') !== false ||
+                stripos($sub['subject_name'], '(Opt)') !== false
+            ) {
+                $is_optional = true;
+            }
+            // পুরোনো data-এর fallback rules।
+            elseif(
+                $stu_group != 'Science' &&
+                (stripos($sub['subject_name'], 'Agri') !== false ||
+                 stripos($sub['subject_name'], 'Agriculture') !== false)
+            ) {
+                $is_optional = true;
+            }
+            elseif(
+                $stu_group == 'Science' &&
+                stripos($sub['subject_name'], 'Higher Math') !== false
+            ) {
+                $is_optional = true;
+            }
+        }
+
+        if($is_optional) {
+            $has_optional_subject = true;
         }
 
         // --- CALCULATION ---
@@ -317,8 +752,14 @@ usort($subjects, function($a, $b) {
             $comb_total = $total + $partner['total'];
             $comb_full = $sub['full_mark'] + $partner['fm'];
             
-            $total_wr_obt = $wr + $partner['wr'];
-            $total_mcq_obt = $mcq + $partner['mcq'];
+            $total_wr_obt = calculationMark($wr) + calculationMark($partner['wr']);
+            $total_mcq_obt = calculationMark($mcq) + calculationMark($partner['mcq']);
+
+            // দুই paper-এর যেকোনো component-এ A থাকলে combined result অবশ্যই Fail।
+            $is_sub_fail = $has_absent || !empty($partner['has_absent']);
+            if ($is_sub_fail) {
+                $is_fail = true;
+            }
 
             // SPECIAL PASS LOGIC
             if(stripos($sub['subject_name'], 'Bangla') !== false) {
@@ -344,7 +785,20 @@ usort($subjects, function($a, $b) {
             $rows[] = $row_data;
 
         } else {
-            $is_sub_fail = !checkSubjectPass($wr, $sub['wr_pass'], $mcq, $sub['mcq_pass'], $prac, $sub['prac_pass'], $sub['is_combined_pass']);
+            $is_sub_fail = $has_absent || !checkSubjectPass(
+                calculationMark($wr),
+                $sub['wr_pass'],
+                calculationMark($mcq),
+                $sub['mcq_pass'],
+                calculationMark($prac),
+                $sub['prac_pass'],
+                $sub['is_combined_pass']
+            );
+
+            // যেকোনো subject/component-এ A থাকলে overall result Fail।
+            if ($has_absent) {
+                $is_fail = true;
+            }
 
             $lg = $is_sub_fail ? 'F' : getGrade($total, $sub['full_mark']);
             $gp = $is_sub_fail ? 0.00 : getGP($total, $sub['full_mark']);
@@ -352,9 +806,13 @@ usort($subjects, function($a, $b) {
             if($is_extra_subject) {
                 // No Calc
             } elseif($is_optional) {
+                // Optional subject-এর 40 নম্বর ও GP 2.00 বাদ দিয়ে শুধু bonus যোগ হবে।
                 if(!$is_sub_fail) {
-                    if($gp > 2.00) $optional_bonus_gp = $gp - 2.00;
-                    if($total > 40) $optional_bonus_mark = $total - 40;
+                    $optional_bonus_gp = max(0, $gp - 2.00);
+                    $optional_bonus_mark = max(0, $total - 40);
+                } else {
+                    $optional_bonus_gp = 0.00;
+                    $optional_bonus_mark = 0;
                 }
             } else {
                 if($gp==0) $is_fail=true;
@@ -376,60 +834,185 @@ usort($subjects, function($a, $b) {
     // --- FINAL CALCULATION ---
     $grand_total_marks = $total_marks_obtained + $optional_bonus_mark;
 
-    $final_gpa = 0.00;
-    if(!$is_fail && $main_sub_count > 0) {
-        $final_gpa = ($total_gpa_sum + $optional_bonus_gp) / $main_sub_count;
-        if($final_gpa > 5.00) $final_gpa = 5.00;
+    // Total GP-এর সঙ্গে optional GP bonus যোগ হবে।
+    $total_gp = $total_gpa_sum + $optional_bonus_gp;
+
+    // Class 9-10-এর জন্য user requirement অনুযায়ী fixed divisor 9।
+    $gpa_divisor = 9;
+    $calculated_gpa = $gpa_divisor > 0
+        ? ($total_gp / $gpa_divisor)
+        : 0.00;
+
+    if($calculated_gpa > 5.00) {
+        $calculated_gpa = 5.00;
     }
 
-    $final_lg = $is_fail ? 'F' : getGrade(($final_gpa * 100), 500); 
-    if(!$is_fail) {
-        if($final_gpa >= 5) $final_lg = 'A+'; elseif($final_gpa >= 4) $final_lg = 'A'; elseif($final_gpa >= 3.5) $final_lg = 'A-';
-        elseif($final_gpa >= 3) $final_lg = 'B'; elseif($final_gpa >= 2) $final_lg = 'C'; elseif($final_gpa >= 1) $final_lg = 'D';
+    // কোনো subject-এ Fail/Absent থাকলে final LG অবশ্যই F।
+    if($is_fail) {
+        $final_lg = 'F';
+    } elseif($calculated_gpa >= 5.00) {
+        $final_lg = 'A+';
+    } elseif($calculated_gpa >= 4.00) {
+        $final_lg = 'A';
+    } elseif($calculated_gpa >= 3.50) {
+        $final_lg = 'A-';
+    } elseif($calculated_gpa >= 3.00) {
+        $final_lg = 'B';
+    } elseif($calculated_gpa >= 2.00) {
+        $final_lg = 'C';
+    } elseif($calculated_gpa >= 1.00) {
+        $final_lg = 'D';
     } else {
         $final_lg = 'F';
-        $final_gpa = 0.00;
     }
+
+    $group_display = getSeniorGroupDisplayName($stu_group);
+    $result_comment = getResultComment($is_fail, $calculated_gpa);
+
+    $display_row_count = 0;
+    foreach ($rows as $display_row) {
+        $display_row_count += !empty($display_row['is_merged']) ? 2 : 1;
+    }
+
+    $marks_spacing_class = $display_row_count >= 13
+        ? 'space-small'
+        : ($display_row_count >= 10 ? 'space-medium' : 'space-large');
+
+    $student_result_pages[] = [
+        'student' => $student,
+        'att' => $att,
+        'exam_title' => $exam_title,
+        'class_num' => $class_num,
+        'is_senior' => $is_senior,
+        'stu_group' => $stu_group,
+        'group_display' => $group_display,
+        'rows' => $rows,
+        'total_marks_obtained' => $total_marks_obtained,
+        'total_gpa_sum' => $total_gpa_sum,
+        'main_sub_count' => $main_sub_count,
+        'is_fail' => $is_fail,
+        'optional_bonus_mark' => $optional_bonus_mark,
+        'optional_bonus_gp' => $optional_bonus_gp,
+        'has_optional_subject' => $has_optional_subject,
+        'grand_total_marks' => $grand_total_marks,
+        'total_gp' => $total_gp,
+        'calculated_gpa' => $calculated_gpa,
+        'final_lg' => $final_lg,
+        'result_comment' => $result_comment,
+        'marks_spacing_class' => $marks_spacing_class,
+    ];
+}
+
+// Position: Pass আগে, তারপর Total Marks, GPA এবং Roll অনুযায়ী।
+$ranked_pages = $student_result_pages;
+
+usort($ranked_pages, function($a, $b) {
+    if((bool)$a['is_fail'] !== (bool)$b['is_fail']) {
+        return $a['is_fail'] ? 1 : -1;
+    }
+
+    if((float)$a['grand_total_marks'] !== (float)$b['grand_total_marks']) {
+        return ((float)$a['grand_total_marks'] < (float)$b['grand_total_marks']) ? 1 : -1;
+    }
+
+    if((float)$a['calculated_gpa'] !== (float)$b['calculated_gpa']) {
+        return ((float)$a['calculated_gpa'] < (float)$b['calculated_gpa']) ? 1 : -1;
+    }
+
+    return (int)$a['student']['roll_number'] <=> (int)$b['student']['roll_number'];
+});
+
+$position_by_student_id = [];
+foreach($ranked_pages as $rank_index => $ranked_page) {
+    $position_by_student_id[(int)$ranked_page['student']['id']] = $rank_index + 1;
+}
+
+// Single/selected roll অনুযায়ী শুধু প্রয়োজনীয় page render হবে।
+$render_student_ids = array_map(
+    'intval',
+    array_column($students, 'id')
+);
+
+$student_result_pages = array_values(array_filter(
+    $student_result_pages,
+    function($page) use ($render_student_ids) {
+        return in_array((int)$page['student']['id'], $render_student_ids, true);
+    }
+));
+
+foreach($student_result_pages as $page_data):
+    extract($page_data);
+
+    $position_number = $position_by_student_id[(int)$student['id']] ?? 0;
+    $position_text = ordinalPosition($position_number);
 ?>
 
 <div class="page-container">
-    <div>
-        <table class="header-table">
+    <div class="content-area">
+        <div class="top-header">
+            <div class="logo-box">
+                <img src="../assets/logo.png" alt="School Logo">
+            </div>
+            <div class="school-box">
+                <div class="school-name">BM UNION SCHOOL &amp; COLLEGE</div>
+                <div class="school-address">Bandar, Narayanganj</div>
+                <div class="transcript-title">ACADEMIC TRANSCRIPT</div>
+                <div class="exam-badge"><?= $exam_title ?></div>
+            </div>
+            <div>
+                    <div class="grade-card">
+                        <div class="grade-title">GRADING SYSTEM</div>
+                        <table class="grade-table">
+                            <thead><tr><th>Marks</th><th>LG</th><th>GP</th></tr></thead>
+                            <tbody>
+                                <tr><td>80–100</td><td>A+</td><td>5.00</td></tr>
+                                <tr><td>70–79</td><td>A</td><td>4.00</td></tr>
+                                <tr><td>60–69</td><td>A-</td><td>3.50</td></tr>
+                                <tr><td>50–59</td><td>B</td><td>3.00</td></tr>
+                                <tr><td>40–49</td><td>C</td><td>2.00</td></tr>
+                                <tr><td>33–39</td><td>D</td><td>1.00</td></tr>
+                                <tr><td>00–32</td><td>F</td><td>0.00</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+            </div>
+        </div>
+
+        <table class="student-info">
             <tr>
-                <td style="width: 15%; text-align: left;">
-                    <img src="../assets/logo.png" style="height: 70px;">
-                </td>
-                <td style="width: 85%; text-align: center;">
-                    <h1>BM UNION SCHOOL & COLLEGE</h1>
-                    <p style="margin:0; font-size:14px; font-weight: bold;">Bandar, Narayanganj</p>
-                    <h4 style="text-decoration: underline;">ACADEMIC TRANSCRIPT</h4>
-                    <div class="badge"><?= $exam_title ?></div>
-                </td>
+                <td class="label">Name:</td>
+                <td class="value"><?= $student['name'] ?></td>
+                <td class="right-label">Roll No:</td>
+                <td class="right-value roll-value"><?= $student['roll_number'] ?></td>
+            </tr>
+            <tr>
+                <td class="label">Student ID:</td>
+                <td class="value"><?= $student['id'] ?></td>
+                <td class="right-label">Class:</td>
+                <td class="right-value"><?= $student['class'] ?> (<?= $group_display ?>)</td>
+            </tr>
+            <tr>
+                <td class="label">Working Days:</td>
+                <td class="value"><?= $att['total'] ?></td>
+                <td class="right-label">Present:</td>
+                <td class="right-value"><?= $att['present'] ?></td>
             </tr>
         </table>
 
-        <table class="info-box">
-            <tr>
-                <td width="15%"><strong>Name:</strong></td> <td width="35%"><?= $student['name'] ?></td>
-                <td width="15%" align="right"><strong>Roll No:</strong></td> <td width="35%" style="border:1px solid #000; text-align:center;"><b><?= $student['roll_number'] ?></b></td>
-            </tr>
-            <tr>
-                <td><strong>Student ID:</strong></td> <td><?= $student['id'] ?></td>
-                <td align="right"><strong>Class:</strong></td> <td align="center"><?= $student['class'] ?> (<?= $stu_group ?>)</td>
-            </tr>
-            <tr>
-                <td><strong>Working Days:</strong></td> <td><?= $att['total'] ?></td>
-                <td align="right"><strong>Present:</strong></td> <td align="center"><?= $att['present'] ?></td>
-            </tr>
-        </table>
-
+        <div class="marks-zone <?= $marks_spacing_class ?>">
         <table class="marks-table">
             <?php if($is_senior): ?>
                 <thead>
                     <tr>
-                        <th class="head-dark" width="30%">Subject</th> <th class="head-dark">Full Mark</th> 
-                        <th class="head-dark">CQ</th> <th class="head-dark">MCQ</th> <th class="head-dark">Pract</th> 
-                        <th class="head-dark">Total</th> <th class="head-dark">L.G</th> <th class="head-dark">G.P</th>
+                        <th class="head-dark" width="27%">Subject</th>
+                        <th class="head-dark">Full Mark</th>
+                        <th class="head-dark">CQ</th>
+                        <th class="head-dark">MCQ</th>
+                        <th class="head-dark">Pract</th>
+                        <th class="head-dark">Total</th>
+                        <th class="head-dark">L.G</th>
+                        <th class="head-dark">G.P</th>
+                        <th class="head-dark">GPA</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -437,16 +1020,17 @@ usort($subjects, function($a, $b) {
                         <?php if($r['is_merged']): ?>
                             <tr>
                                 <td class="text-start"><?= $r['name'] ?></td> <td><?= $r['fm'] ?></td> 
-                                <td><?= $r['wr'] ?></td> <td><?= $r['mcq'] ?></td> <td><?= ($r['prac']>0?$r['prac']:'-') ?></td>
+                                <td><?= showMark($r['wr']) ?></td> <td><?= showMark($r['mcq']) ?></td> <td><?= showMark($r['prac']) ?></td>
                                 <td><b><?= $r['total'] ?></b></td>
                                 
                                 <td rowspan="2" class="merged-cell"><b><?= $r['lg'] ?></b></td>
                                 <td rowspan="2" class="merged-cell"><b><?= number_format($r['gp'], 2) ?></b></td>
+                                <td rowspan="2" class="merged-cell gpa-placeholder">-</td>
                             </tr>
                             
                             <tr>
                                 <td class="text-start"><?= $r['partner']['name'] ?></td> <td><?= $r['partner']['fm'] ?></td> 
-                                <td><?= $r['partner']['wr'] ?></td> <td><?= $r['partner']['mcq'] ?></td> <td><?= ($r['partner']['prac']>0?$r['partner']['prac']:'-') ?></td>
+                                <td><?= showMark($r['partner']['wr']) ?></td> <td><?= showMark($r['partner']['mcq']) ?></td> <td><?= showMark($r['partner']['prac']) ?></td>
                                 <td><b><?= $r['partner']['total'] ?></b></td>
                             </tr>
                         <?php else: ?>
@@ -456,9 +1040,11 @@ usort($subjects, function($a, $b) {
                                     <?php if($r['is_optional']) echo " <small><b>(Opt)</b></small>"; ?>
                                 </td> 
                                 <td><?= $r['fm'] ?></td> 
-                                <td><?= $r['wr'] ?></td> <td><?= $r['mcq'] ?></td> <td><?= ($r['prac']>0?$r['prac']:'-') ?></td>
+                                <td><?= showMark($r['wr']) ?></td> <td><?= showMark($r['mcq']) ?></td> <td><?= showMark($r['prac']) ?></td>
                                 <td><b><?= $r['total'] ?></b></td>
-                                <td><b><?= $r['lg'] ?></b></td> <td><b><?= number_format($r['gp'], 2) ?></b></td>
+                                <td><b><?= $r['lg'] ?></b></td>
+                                <td><b><?= number_format($r['gp'], 2) ?></b></td>
+                                <td class="gpa-placeholder">-</td>
                             </tr>
                         <?php endif; ?>
                     <?php endforeach; ?>
@@ -470,34 +1056,57 @@ usort($subjects, function($a, $b) {
                 <tr style="background:#f9f9f9; font-weight:bold;">
                     <td colspan="<?= ($is_senior || $result_type!='grand_final') ? 5 : 8 ?>" style="text-align:right; padding-right:15px; vertical-align: middle; font-size:16px;">
                         TOTAL RESULT:
-                        <?php if($optional_bonus_mark > 0): ?>
-                            <br><span style="font-size: 11px; font-weight: normal; color: #555;">
+                        <?php if($has_optional_subject): ?>
+                            <br><span class="optional-note">
                                 (Main: <?= $total_marks_obtained ?> + Opt Bonus: <?= $optional_bonus_mark ?>)
                             </span>
                         <?php endif; ?>
                     </td>
-                    <td style="vertical-align: middle; font-size:16px;"><?= $grand_total_marks ?></td>
-                    <td style="vertical-align: middle; font-size:16px;"><?= $final_lg ?></td>
                     <td style="vertical-align: middle; font-size:16px;">
-                        <?= number_format($final_gpa, 2) ?>
-                        <?php if($optional_bonus_gp > 0 && !$is_fail): ?>
-                            <br><span style="font-size: 10px; font-weight: normal; color: #555;">
+                        <?= $grand_total_marks ?>
+                    </td>
+
+                    <td style="vertical-align: middle; font-size:16px;">
+                        <?= $final_lg ?>
+                    </td>
+
+                    <td style="vertical-align: middle; font-size:15px;">
+                        <?= number_format($total_gp, 2) ?>
+                        <?php if($optional_bonus_gp > 0): ?>
+                            <br><span class="optional-note">
                                 (+<?= number_format($optional_bonus_gp, 2) ?> Bonus)
                             </span>
                         <?php endif; ?>
                     </td>
+
+                    <td style="vertical-align: middle; font-size:15px;">
+                        <?= number_format($calculated_gpa, 2) ?>
+                        <br><span class="optional-note">(TGP ÷ 9)</span>
+                    </td>
                 </tr>
             </tfoot>
         </table>
+
+        <div class="result-summary">
+            <div class="result-summary-item">
+                <div class="result-summary-label">Position</div>
+                <div class="result-summary-value"><?= $position_text ?></div>
+            </div>
+
+            <div class="result-summary-item result-summary-comment">
+                <div class="result-summary-label">Comment</div>
+                <div class="result-summary-value"><?= $result_comment ?></div>
+            </div>
+        </div>
+        </div>
     </div>
 
-    <div> 
+    <div class="bottom-area">
         <div class="signatures">
-            <div>Class Teacher</div>
-            <div>Guardian</div>
-            <div>Headmaster</div>
+            <div class="signature-box">Class Teacher</div>
+            <div class="signature-box">Guardian</div>
+            <div class="signature-box">Headmaster</div>
         </div>
-        
         <div class="footer">Generated on: <?= date('d-M-Y h:i A') ?> | BM Union School IT System</div>
     </div>
 </div>

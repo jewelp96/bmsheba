@@ -1,38 +1,30 @@
 <?php
+/**
+ * admin/add_student.php
+ * এই কোডটি সরাসরি আপনার অ্যাডমিন ফোল্ডারে পেস্ট করুন।
+ */
+
 // ১. সেশন এবং পাথ সেটআপ
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
 
+// ২. পাথ কনফিগারেশন (অ্যাডমিন ফোল্ডার থেকে রুট এক ধাপ পেছনে)
 $rootPath = dirname(__DIR__);
 require_once $rootPath . '/config.php';
 require_once $rootPath . '/common_links.php';
 
-// ৩. লগইন ও রোল চেক
-if (!isset($_SESSION['user_id']) || !in_array($_SESSION['role'], ['admin', 'teacher'])) {
-    header("Location: " . ROOT_URL . "login.php");
+// ৩. অ্যাডমিন লগইন চেক (অ্যাডমিন ছাড়া অন্য কেউ এই ফোল্ডারে ঢুকতে পারবে না)
+if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
+    header("Location: ../login.php");
     exit;
 }
 
 $role = $_SESSION['role'];
-$page_title = 'একসাথে অনেক শিক্ষার্থী যোগ করুন';
+$page_title = 'নতুন শিক্ষার্থী যোগ করুন (অ্যাডমিন)';
 
-// --- ডাটাবেস থেকে ক্লাস এবং সেকশন লোড করা ---
-$class_sections_map = [];
-try {
-    $stmt_sec = $pdo->query("SELECT class_name, section_name FROM class_section ORDER BY (class_name + 0) ASC, section_name ASC");
-    $all_data = $stmt_sec->fetchAll(PDO::FETCH_ASSOC);
-
-    foreach ($all_data as $row) {
-        $class_sections_map[$row['class_name']][] = $row['section_name'];
-    }
-} catch (PDOException $e) {
-    die("DB Error: " . $e->getMessage());
-}
-
-// -------------------- ৪. ফরম হ্যান্ডেল (POST) --------------------
+// -------------------- ৪. ডাটাবেসে সেভ করার লজিক --------------------
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-
     $names         = $_POST['name'];
     $roll_numbers  = $_POST['roll_number'];
     $classes       = $_POST['class'];
@@ -50,21 +42,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $phone  = trim($parentPhones[$i]);
 
             if ($name && $class) {
-                // --- ফোন নম্বর লজিক পরিবর্তন (88 বাদ দিয়ে 0 রাখা) ---
-                // নম্বর থেকে স্পেস বা অন্য চিহ্ন মুছে ফেলা
-                $phone = str_replace([' ', '-', '+'], '', $phone);
-
-                // যদি নম্বরটি '880' দিয়ে শুরু হয় তবে '88' বাদ দিয়ে '0' রাখা
-                if (substr($phone, 0, 3) === '880') {
-                    $phone = substr($phone, 2);
-                }
-                // যদি নম্বরটি '88' দিয়ে শুরু হয় কিন্তু ০ নেই (যেমন 8817...) তবে শুরুতে ০ যোগ করা
-                elseif (substr($phone, 0, 2) === '88') {
-                    $phone = '0' . substr($phone, 2);
-                }
-                // যদি ইউজার ০ ছাড়াই ১০ ডিজিট দেয় (যেমন 1712...) তবে শুরুতে ০ যোগ করা
-                elseif (strlen($phone) === 10 && substr($phone, 0, 1) !== '0') {
-                    $phone = '0' . $phone;
+                // ফোন নম্বর নরমালাইজেশন
+                if (substr($phone, 0, 2) === '01' && strlen($phone) === 11) {
+                    $phone = '88' . substr($phone, 1);
                 }
 
                 $stmt = $pdo->prepare(
@@ -78,8 +58,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $pdo->commit(); 
         $_SESSION['success'] = "✅ শিক্ষার্থীরা সফলভাবে যোগ হয়েছে";
         
-        $redirect_url = ($role === 'admin') ? '../admin/manage_students.php' : 'manage_students.php';
-        header('Location: ' . $redirect_url);
+        // অ্যাডমিন ফোল্ডারের ভেতরেই রিডাইরেক্ট হবে
+        header('Location: manage_students.php');
         exit;
 
     } catch (Exception $e) {
@@ -88,16 +68,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
-// ৫. হেডার সিলেকশন
-if ($role === 'admin') {
-    require_once $rootPath . '/admin/header_admin.php';
-} else {
-    require_once $rootPath . '/header.php';
-}
+// ৫. অ্যাডমিন হেডার লোড করা (আপনার অ্যাডমিন ফোল্ডার থেকে সরাসরি)
+require_once 'header_admin.php'; 
 ?>
 
-<div class="container mt-4 main-content">
-    <h2 class="mb-4 text-center">➕ একসাথে অনেক শিক্ষার্থী যোগ করুন</h2>
+<div class="container mt-4">
+    <h2 class="mb-4 text-center">➕ (Admin) একসাথে অনেক শিক্ষার্থী যোগ করুন</h2>
 
     <?php if (isset($_SESSION['success'])): ?>
         <div class="alert alert-success mb-3"><?= $_SESSION['success']; unset($_SESSION['success']); ?></div>
@@ -107,9 +83,9 @@ if ($role === 'admin') {
         <div class="alert alert-danger mb-3"><?= $_SESSION['error']; unset($_SESSION['error']); ?></div>
     <?php endif; ?>
 
-    <form method="post" action="">
+    <form method="post" action="add_student.php">
         <div id="students-container">
-            <div class="row mb-3 shadow-sm p-2 bg-light rounded student-row">
+            <div class="row mb-3 shadow-sm p-2 bg-light rounded border">
                 <div class="col-md-3">
                     <input type="text" name="name[]" class="form-control" placeholder="নাম" required>
                 </div>
@@ -117,70 +93,80 @@ if ($role === 'admin') {
                     <input type="text" name="roll_number[]" class="form-control" placeholder="রোল" required>
                 </div>
                 <div class="col-md-2">
-                    <select name="class[]" class="form-select class-select" required onchange="updateSectionOptions(this)">
+                    <select name="class[]" class="form-select" required>
                         <option value="">ক্লাস</option>
-                        <?php foreach ($class_sections_map as $cls => $secs): ?>
-                            <option value="<?= $cls ?>"><?= $cls ?></option>
-                        <?php endforeach; ?>
+                        <option>10</option><option>9</option><option>8</option>
+                        <option>7</option><option>6</option>
                     </select>
                 </div>
                 <div class="col-md-2">
-                    <select name="section[]" class="form-select section-select" required>
-                        <option value="">আগে ক্লাস দিন</option>
+                    <select name="section[]" class="form-select" required>
+                        <option value="">সেকশন</option>
+                        <option>SC-A1</option><option>SC-A2</option>
+                        <option>B.S-A</option><option>B.S-B</option>
+                        <option>Hum-A</option><option>A</option><option>B</option>
                     </select>
                 </div>
                 <div class="col-md-3">
-                    <input type="text" name="parent_phone[]" class="form-control" placeholder="ফোন (যেমন: 017...)" required pattern="[0-9]{11,13}" title="১১ ডিজিটের মোবাইল নম্বর দিন">
+                    <input type="text" name="parent_phone[]" class="form-control" placeholder="অভিভাবকের ফোন" required>
                 </div>
             </div>
         </div>
 
         <div class="text-center mb-3">
-            <button type="button" onclick="addRow()" class="btn btn-secondary">➕ আরো শিক্ষার্থী যোগ করুন</button>
+            <button type="button" onclick="addRow()" class="btn btn-secondary btn-sm">
+                ➕ আরো ছাত্রের ঘর যোগ করুন
+            </button>
         </div>
 
         <div class="text-center border-top pt-3">
-            <button type="submit" class="btn btn-success px-5">💾 সেভ করুন</button>
+            <button type="submit" class="btn btn-success px-5">💾 অ্যাডমিন প্যানেলে সেভ করুন</button>
+        </div>
+
+        <div class="mt-3 text-center">
+            <a href="admin_dashboard.php" class="btn btn-outline-secondary">
+                ← অ্যাডমিন ড্যাশবোর্ডে ফিরে যান
+            </a>
         </div>
     </form>
 </div>
 
 <script>
-const classData = <?php echo json_encode($class_sections_map); ?>;
-function updateSectionOptions(classSelectElement) {
-    const row = classSelectElement.closest('.student-row');
-    const sectionSelect = row.querySelector('.section-select');
-    const selectedClass = classSelectElement.value;
-    sectionSelect.innerHTML = '<option value="">সেকশন</option>';
-    if (selectedClass && classData[selectedClass]) {
-        classData[selectedClass].forEach(sec => {
-            const option = document.createElement('option');
-            option.value = sec;
-            option.textContent = sec;
-            sectionSelect.appendChild(option);
-        });
-    }
-}
-
 function addRow() {
     const container = document.getElementById('students-container');
     const row = document.createElement('div');
-    row.className = 'row mb-3 shadow-sm p-2 bg-light rounded student-row';
-    let classOptions = '<option value="">ক্লাস</option>';
-    for (let cls in classData) { classOptions += `<option value="${cls}">${cls}</option>`; }
-
+    row.className = 'row mb-3 shadow-sm p-2 bg-light rounded border';
     row.innerHTML = `
-        <div class="col-md-3"><input type="text" name="name[]" class="form-control" placeholder="নাম" required></div>
-        <div class="col-md-2"><input type="text" name="roll_number[]" class="form-control" placeholder="রোল" required></div>
-        <div class="col-md-2"><select name="class[]" class="form-select class-select" required onchange="updateSectionOptions(this)">${classOptions}</select></div>
-        <div class="col-md-2"><select name="section[]" class="form-select section-select" required><option value="">আগে ক্লাস দিন</option></select></div>
-        <div class="col-md-3"><input type="text" name="parent_phone[]" class="form-control" placeholder="ফোন" required></div>
+        <div class="col-md-3">
+            <input type="text" name="name[]" class="form-control" placeholder="নাম" required>
+        </div>
+        <div class="col-md-2">
+            <input type="text" name="roll_number[]" class="form-control" placeholder="রোল" required>
+        </div>
+        <div class="col-md-2">
+            <select name="class[]" class="form-select" required>
+                <option value="">ক্লাস</option>
+                <option>10</option><option>9</option><option>8</option>
+                <option>7</option><option>6</option>
+            </select>
+        </div>
+        <div class="col-md-2">
+            <select name="section[]" class="form-select" required>
+                <option value="">সেকশন</option>
+                <option>SC-A1</option><option>SC-A2</option>
+                <option>B.S-A</option><option>B.S-B</option>
+                <option>Hum-A</option><option>A</option><option>B</option>
+            </select>
+        </div>
+        <div class="col-md-3">
+            <input type="text" name="parent_phone[]" class="form-control" placeholder="অভিভাবকের ফোন" required>
+        </div>
     `;
     container.appendChild(row);
 }
 </script>
 
 <?php
-if ($role === 'admin') { require_once $rootPath . '/admin/footer_admin.php'; } 
-else { require_once $rootPath . '/footer.php'; }
+// ৬. অ্যাডমিন ফুটার লোড করা
+require_once 'footer_admin.php'; 
 ?>

@@ -1,21 +1,210 @@
 <?php
-// ফাইল: Result_system/mark_entry_subject.php
-session_start();
-error_reporting(0);
+// File: result_system/mark_entry_subject.php
 
-if(!isset($_SESSION['user_id'])) { header("Location: login.php"); exit; }
-include 'header_teacher.php'; 
-include 'db_config.php';
-
-if(file_exists('log_function.php')) {
-    include 'log_function.php';
-} elseif(file_exists('log_helper.php')) {
-    include 'log_helper.php';
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
 }
 
+error_reporting(0);
+ini_set('display_errors', '0');
+
+if (!isset($_SESSION['user_id'])) {
+    header('Location: login.php');
+    exit;
+}
+
+require_once __DIR__ . '/db_config.php';
+
 $login_id = $_SESSION['user_id'];
-$login_name = $_SESSION['username'];
+$login_name = $_SESSION['username'] ?? '';
 $user_type = $_SESSION['user_type'] ?? 'teacher';
+
+/*
+|--------------------------------------------------------------------------
+| Global Subject Teacher Lock
+|--------------------------------------------------------------------------
+| Helper file প্রয়োজন নেই।
+| Table না থাকলে page Open থাকবে।
+*/
+$global_st_status = 'open';
+$global_lock_message = 'Time is over. Please contact your admin.';
+
+try {
+    $global_stmt = $pdo_result->query(
+        "SELECT st_status, lock_message
+         FROM result_global_control
+         WHERE id = 1
+         LIMIT 1"
+    );
+
+    $global_row = $global_stmt->fetch(PDO::FETCH_ASSOC);
+
+    if ($global_row) {
+        $global_st_status =
+            ($global_row['st_status'] ?? 'open') === 'closed'
+                ? 'closed'
+                : 'open';
+
+        if (trim((string)($global_row['lock_message'] ?? '')) !== '') {
+            $global_lock_message =
+                trim((string)$global_row['lock_message']);
+        }
+    }
+} catch (Throwable $e) {
+    // Table না থাকলে বা query fail হলে mark entry Open থাকবে।
+    error_log(
+        'ST global lock check: ' . $e->getMessage()
+    );
+}
+
+if (
+    $user_type !== 'admin' &&
+    $global_st_status === 'closed'
+) {
+    include __DIR__ . '/header_teacher.php';
+
+    $safe_message = htmlspecialchars(
+        $global_lock_message,
+        ENT_QUOTES,
+        'UTF-8'
+    );
+
+    echo "
+        <div class='container mt-5 mb-5'>
+            <div class='alert alert-danger text-center shadow p-5'>
+                <h2 class='text-danger fw-bold'>
+                    <i class='fas fa-lock'></i>
+                    Mark Entry Closed
+                </h2>
+
+                <p class='lead mb-3'>
+                    {$safe_message}
+                </p>
+
+                <a
+                    href='teacher_dashboard.php'
+                    class='btn btn-dark'
+                >
+                    ড্যাশবোর্ড
+                </a>
+            </div>
+        </div>
+    ";
+
+    include __DIR__ . '/footer_teacher.php';
+    exit;
+}
+
+include __DIR__ . '/header_teacher.php';
+
+if (file_exists(__DIR__ . '/log_function.php')) {
+    include __DIR__ . '/log_function.php';
+} elseif (file_exists(__DIR__ . '/log_helper.php')) {
+    include __DIR__ . '/log_helper.php';
+}
+
+
+function subjectTeacherEscape($value): string
+{
+    return htmlspecialchars(
+        (string)$value,
+        ENT_QUOTES,
+        'UTF-8'
+    );
+}
+
+function subjectTeacherClassNumber(string $className): int
+{
+    return preg_match('/\d+/', $className, $match)
+        ? (int)$match[0]
+        : 0;
+}
+
+function subjectTeacherIsIct(string $subjectName): bool
+{
+    $subjectName = strtolower(trim($subjectName));
+
+    return (
+        $subjectName === 'ict' ||
+        strpos($subjectName, 'ict') !== false ||
+        strpos(
+            $subjectName,
+            'information and communication technology'
+        ) !== false
+    );
+}
+
+function subjectTeacherIctMode(
+    string $className,
+    string $subjectName
+): string {
+    if (!subjectTeacherIsIct($subjectName)) {
+        return 'normal';
+    }
+
+    $classNumber = subjectTeacherClassNumber($className);
+
+    if (in_array($classNumber, [6, 7, 8], true)) {
+        return 'junior';
+    }
+
+    if (in_array($classNumber, [9, 10], true)) {
+        return 'senior';
+    }
+
+    return 'normal';
+}
+
+function subjectTeacherShowMark($value): string
+{
+    if ($value === null || $value === '') {
+        return '';
+    }
+
+    if ((int)$value === -1) {
+        return 'A';
+    }
+
+    return subjectTeacherEscape($value);
+}
+
+function subjectTeacherJuniorWritten(
+    $mcqMark,
+    $writtenMark
+): string {
+    if ((int)$mcqMark === -1 || (int)$writtenMark === -1) {
+        return 'A';
+    }
+
+    $mcq = ($mcqMark === null || $mcqMark === '')
+        ? 0
+        : (float)$mcqMark;
+
+    $written = ($writtenMark === null || $writtenMark === '')
+        ? 0
+        : (float)$writtenMark;
+
+    $combined = $mcq + $written;
+
+    return $combined == 0.0
+        ? ''
+        : subjectTeacherEscape($combined);
+}
+
+function subjectTeacherNormalizeMark($value)
+{
+    $value = strtoupper(trim((string)$value));
+
+    if ($value === 'A') {
+        return -1;
+    }
+
+    if ($value === '' || !is_numeric($value)) {
+        return 0;
+    }
+
+    return (float)$value;
+}
 
 // ২. আইডি হান্টিং লজিক
 $all_possible_ids = [];
@@ -42,14 +231,14 @@ $found_count = 0;
 try {
     if ($user_type == 'admin') {
         $sql = "SELECT st.class_name, st.section_name, st.subject_id, s.subject_name 
-                FROM school_result_db.subject_teachers st
-                JOIN school_result_db.subjects s ON st.subject_id = s.id";
+                FROM subject_teachers st
+                JOIN subjects s ON st.subject_id = s.id";
         $stmt = $pdo_result->query($sql);
     } else {
         $placeholders = implode(',', array_fill(0, count($all_possible_ids), '?'));
         $sql = "SELECT st.class_name, st.section_name, st.subject_id, s.subject_name 
-                FROM school_result_db.subject_teachers st
-                JOIN school_result_db.subjects s ON st.subject_id = s.id
+                FROM subject_teachers st
+                JOIN subjects s ON st.subject_id = s.id
                 WHERE st.teacher_id IN ($placeholders)";
         $stmt = $pdo_result->prepare($sql);
         $stmt->execute(array_values($all_possible_ids));
@@ -62,6 +251,51 @@ try {
         ];
     }
 } catch (Exception $e) {}
+
+$selected_exam = trim((string)($_POST['exam_id'] ?? ''));
+$selected_class = trim((string)($_POST['class_name'] ?? ''));
+$selected_section = trim((string)($_POST['section_name'] ?? ''));
+$selected_subject = trim((string)($_POST['subject_id'] ?? ''));
+
+$selected_subject_name = '';
+$subject_ict_mode = 'normal';
+$is_junior_ict = false;
+$is_senior_ict = false;
+
+if (
+    $selected_class !== '' &&
+    $selected_subject !== ''
+) {
+    try {
+        $subject_name_stmt = $pdo_result->prepare(
+            "SELECT subject_name
+             FROM subjects
+             WHERE id = ?
+             LIMIT 1"
+        );
+
+        $subject_name_stmt->execute([
+            (int)$selected_subject,
+        ]);
+
+        $selected_subject_name = trim(
+            (string)$subject_name_stmt->fetchColumn()
+        );
+
+        $subject_ict_mode = subjectTeacherIctMode(
+            $selected_class,
+            $selected_subject_name
+        );
+
+        $is_junior_ict = ($subject_ict_mode === 'junior');
+        $is_senior_ict = ($subject_ict_mode === 'senior');
+    } catch (Throwable $e) {
+        error_log(
+            'Subject teacher ICT mode: ' .
+            $e->getMessage()
+        );
+    }
+}
 
 // =================== 🔴 DEADLINE & LOCK CHECK (Section Wise for ST) ===================
 if(isset($_POST['search']) || isset($_POST['save_marks'])) {
@@ -103,12 +337,25 @@ if(isset($_POST['search']) || isset($_POST['save_marks'])) {
 $students = [];
 $msg = "";
 if(isset($_POST['search'])) {
-    $sql = "SELECT s.id, s.name, s.roll_number, m.mcq_mark, m.written_mark, m.practical_mark, m.total_mark 
-            FROM attendance.students s 
-            LEFT JOIN school_result_db.marks m ON s.id = m.student_id AND m.exam_id = ? AND m.subject_id = ?
-            WHERE s.class = ? AND s.section = ? ORDER BY s.roll_number ASC";
+    $safeResultDb = str_replace('`', '``', $db_result_name);
+
+    $sql = "SELECT s.id, s.name, s.roll_number,
+                   m.mcq_mark, m.written_mark, m.practical_mark, m.total_mark
+            FROM students s
+            LEFT JOIN `{$safeResultDb}`.`marks` m
+                ON s.id = m.student_id
+                AND m.exam_id = ?
+                AND m.subject_id = ?
+            WHERE s.class = ?
+              AND s.section = ?
+            ORDER BY CAST(s.roll_number AS UNSIGNED) ASC";
     $stmt = $pdo_att->prepare($sql);
-    $stmt->execute([$_POST['exam_id'], $_POST['subject_id'], $_POST['class_name'], $_POST['section_name']]);
+    $stmt->execute([
+        $selected_exam,
+        $selected_subject,
+        $selected_class,
+        $selected_section,
+    ]);
     $students = $stmt->fetchAll();
     if(!$students) $msg = "<div class='alert alert-warning'>কোনো ছাত্র পাওয়া যায়নি!</div>";
 }
@@ -119,20 +366,41 @@ if(isset($_POST['save_marks'])) {
     $change_logs = []; 
 
     foreach($_POST['student_ids'] as $sid) {
-        $m_new = (strtoupper(trim($_POST['mcq'][$sid] ?? ''))=='A') ? -1 : ($_POST['mcq'][$sid] ?? 0);
-        $w_new = (strtoupper(trim($_POST['written'][$sid] ?? ''))=='A') ? -1 : ($_POST['written'][$sid] ?? 0);
-        $p_new = (strtoupper(trim($_POST['practical'][$sid] ?? ''))=='A') ? -1 : ($_POST['practical'][$sid] ?? 0);
-        
-        $m_new = ($m_new === '') ? 0 : $m_new;
-        $w_new = ($w_new === '') ? 0 : $w_new;
-        $p_new = ($p_new === '') ? 0 : $p_new;
+        if ($is_junior_ict) {
+            // Class 6-8 ICT: combined Written + Practical
+            $m_new = 0;
+            $w_new = subjectTeacherNormalizeMark(
+                $_POST['written'][$sid] ?? ''
+            );
+        } elseif ($is_senior_ict) {
+            // Class 9-10 ICT: MCQ + Practical
+            $m_new = subjectTeacherNormalizeMark(
+                $_POST['mcq'][$sid] ?? ''
+            );
+            $w_new = 0;
+        } else {
+            // Other subjects: Written → MCQ → Practical
+            $w_new = subjectTeacherNormalizeMark(
+                $_POST['written'][$sid] ?? ''
+            );
+            $m_new = subjectTeacherNormalizeMark(
+                $_POST['mcq'][$sid] ?? ''
+            );
+        }
 
-        $t = ($m_new<0?0:$m_new) + ($w_new<0?0:$w_new) + ($p_new<0?0:$p_new);
+        $p_new = subjectTeacherNormalizeMark(
+            $_POST['practical'][$sid] ?? ''
+        );
+
+        $t =
+            ($m_new < 0 ? 0 : $m_new) +
+            ($w_new < 0 ? 0 : $w_new) +
+            ($p_new < 0 ? 0 : $p_new);
         $gp=0;$gl='F'; 
         if($t>=33){$gp=1;$gl='D';} if($t>=40){$gp=2;$gl='C';} if($t>=50){$gp=3;$gl='B';} 
         if($t>=60){$gp=3.5;$gl='A-';} if($t>=70){$gp=4;$gl='A';} if($t>=80){$gp=5;$gl='A+';}
 
-        $old_sql = "SELECT mcq_mark, written_mark, practical_mark FROM school_result_db.marks 
+        $old_sql = "SELECT mcq_mark, written_mark, practical_mark FROM marks 
                     WHERE exam_id=? AND student_id=? AND subject_id=?";
         $stmt_old = $pdo_result->prepare($old_sql);
         $stmt_old->execute([$_POST['exam_id'], $sid, $_POST['subject_id']]);
@@ -153,7 +421,7 @@ if(isset($_POST['save_marks'])) {
             $change_logs[] = "Roll $roll (" . implode(', ', $diff_msg) . ")";
         }
 
-        $pdo_result->prepare("INSERT INTO school_result_db.marks (exam_id, student_id, class_name, subject_id, mcq_mark, written_mark, practical_mark, total_mark, grade_point, letter_grade) VALUES (?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE mcq_mark=?, written_mark=?, practical_mark=?, total_mark=?, grade_point=?, letter_grade=?")
+        $pdo_result->prepare("INSERT INTO marks (exam_id, student_id, class_name, subject_id, mcq_mark, written_mark, practical_mark, total_mark, grade_point, letter_grade) VALUES (?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE mcq_mark=?, written_mark=?, practical_mark=?, total_mark=?, grade_point=?, letter_grade=?")
         ->execute([$_POST['exam_id'], $sid, $_POST['class_name'], $_POST['subject_id'], $m_new, $w_new, $p_new, $t, $gp, $gl, $m_new, $w_new, $p_new, $t, $gp, $gl]);
         $c++;
     }
@@ -174,6 +442,117 @@ if(isset($_POST['save_marks'])) {
 }
 ?>
 
+
+<style>
+/*
+|--------------------------------------------------------------------------
+| Teacher Mark Entry - Mobile Responsive Fix
+|--------------------------------------------------------------------------
+| ছোট screen-এ mark input অতিরিক্ত সরু হয়ে digit কেটে যাওয়া বন্ধ করবে।
+| Table horizontal scroll হবে, কিন্তু input-এর minimum width থাকবে।
+*/
+.teacher-mark-table-wrap {
+    width: 100%;
+    overflow-x: auto !important;
+    overflow-y: visible;
+    -webkit-overflow-scrolling: touch;
+}
+
+.teacher-mark-table {
+    width: 100%;
+    min-width: 720px;
+    table-layout: fixed;
+}
+
+.teacher-mark-table th,
+.teacher-mark-table td {
+    vertical-align: middle;
+}
+
+.teacher-mark-table th:first-child,
+.teacher-mark-table td:first-child {
+    width: 220px;
+    min-width: 220px;
+}
+
+.teacher-mark-table th:last-child,
+.teacher-mark-table td:last-child {
+    width: 95px;
+    min-width: 95px;
+}
+
+.teacher-mark-table th:not(:first-child):not(:last-child),
+.teacher-mark-table td:not(:first-child):not(:last-child) {
+    width: 125px;
+    min-width: 125px;
+}
+
+.teacher-mark-table .st-mark-input,
+.teacher-mark-table .ct-mark-input {
+    display: block;
+    width: 100% !important;
+    min-width: 88px;
+    height: 48px;
+    padding: 8px 10px !important;
+    box-sizing: border-box;
+    font-size: 16px !important;
+    font-weight: 700;
+    line-height: 1.25;
+    text-align: center;
+    text-overflow: clip;
+}
+
+@media (max-width: 767.98px) {
+    .teacher-mark-table {
+        min-width: 680px;
+    }
+
+    .teacher-mark-table th:first-child,
+    .teacher-mark-table td:first-child {
+        width: 190px;
+        min-width: 190px;
+    }
+
+    .teacher-mark-table th:not(:first-child):not(:last-child),
+    .teacher-mark-table td:not(:first-child):not(:last-child) {
+        width: 115px;
+        min-width: 115px;
+    }
+
+    .teacher-mark-table th:last-child,
+    .teacher-mark-table td:last-child {
+        width: 85px;
+        min-width: 85px;
+    }
+
+    .teacher-mark-table .st-mark-input,
+    .teacher-mark-table .ct-mark-input {
+        min-width: 86px;
+        height: 46px;
+        padding-left: 8px !important;
+        padding-right: 8px !important;
+    }
+}
+
+@media (max-width: 420px) {
+    .teacher-mark-table {
+        min-width: 650px;
+    }
+
+    .teacher-mark-table th:first-child,
+    .teacher-mark-table td:first-child {
+        width: 180px;
+        min-width: 180px;
+    }
+
+    .teacher-mark-table th:not(:first-child):not(:last-child),
+    .teacher-mark-table td:not(:first-child):not(:last-child) {
+        width: 110px;
+        min-width: 110px;
+    }
+}
+</style>
+
 <div class="container mt-4">
     <?php if($found_count == 0): ?>
     <div class="alert alert-danger shadow">
@@ -193,7 +572,7 @@ if(isset($_POST['save_marks'])) {
                         <select name="exam_id" class="form-control" required>
                             <option value="">Select Exam</option>
                             <?php 
-                            $exs = $pdo_result->query("SELECT * FROM school_result_db.exams ORDER BY id DESC")->fetchAll();
+                            $exs = $pdo_result->query("SELECT * FROM exams ORDER BY id DESC")->fetchAll();
                             foreach($exs as $e) echo "<option value='{$e['id']}'>{$e['exam_name']}</option>"; 
                             ?>
                         </select>
@@ -209,25 +588,170 @@ if(isset($_POST['save_marks'])) {
     
     <?php if(!empty($students)): ?>
     <form method="POST">
-        <input type="hidden" name="exam_id" value="<?=$_POST['exam_id']?>">
-        <input type="hidden" name="class_name" value="<?=$_POST['class_name']?>">
-        <input type="hidden" name="section_name" value="<?=$_POST['section_name']?>">
-        <input type="hidden" name="subject_id" value="<?=$_POST['subject_id']?>">
+        <input type="hidden" name="exam_id" value="<?= subjectTeacherEscape($selected_exam) ?>">
+        <input type="hidden" name="class_name" value="<?= subjectTeacherEscape($selected_class) ?>">
+        <input type="hidden" name="section_name" value="<?= subjectTeacherEscape($selected_section) ?>">
+        <input type="hidden" name="subject_id" value="<?= subjectTeacherEscape($selected_subject) ?>">
         
-        <div class="table-responsive card mt-2">
-            <table class="table table-bordered text-center mb-0">
-                <thead class="bg-light"><tr><th>Name</th><th>MCQ</th><th>Written</th><th>Prac</th><th>Total</th></tr></thead>
+        <div class="table-responsive card mt-2 teacher-mark-table-wrap">
+            <table class="table table-bordered text-center mb-0 align-middle teacher-mark-table">
+                <thead class="bg-light">
+                    <tr>
+                        <?php if ($is_junior_ict): ?>
+                            <th width="30%">Name</th>
+                            <th width="30%">
+                                Written
+                                <small class="d-block text-muted">
+                                    MCQ + Written
+                                </small>
+                            </th>
+                            <th width="25%">Practical</th>
+                            <th width="15%">Total</th>
+
+                        <?php elseif ($is_senior_ict): ?>
+                            <th width="30%">Name</th>
+                            <th width="30%">MCQ</th>
+                            <th width="25%">Practical</th>
+                            <th width="15%">Total</th>
+
+                        <?php else: ?>
+                            <th width="25%">Name</th>
+                            <th width="20%">Written</th>
+                            <th width="20%">MCQ</th>
+                            <th width="20%">Practical</th>
+                            <th width="15%">Total</th>
+                        <?php endif; ?>
+                    </tr>
+                </thead>
+
                 <tbody>
                 <?php foreach($students as $s): ?>
                     <tr>
                         <td class="text-start">
-                            <input type="hidden" name="student_ids[]" value="<?=$s['id']?>">
-                            <input type="hidden" name="roll[<?=$s['id']?>]" value="<?=$s['roll_number']?>"> <b><?=$s['name']?></b><br><small>Roll: <?=$s['roll_number']?></small>
+                            <input
+                                type="hidden"
+                                name="student_ids[]"
+                                value="<?= subjectTeacherEscape($s['id']) ?>"
+                            >
+
+                            <input
+                                type="hidden"
+                                name="roll[<?= subjectTeacherEscape($s['id']) ?>]"
+                                value="<?= subjectTeacherEscape($s['roll_number']) ?>"
+                            >
+
+                            <b><?= subjectTeacherEscape($s['name']) ?></b>
+                            <br>
+                            <small>
+                                Roll:
+                                <?= subjectTeacherEscape($s['roll_number']) ?>
+                            </small>
                         </td>
-                        <td><input type="text" name="mcq[<?=$s['id']?>]" class="form-control text-center" value="<?=($s['mcq_mark']==-1?'A':$s['mcq_mark'])?>"></td>
-                        <td><input type="text" name="written[<?=$s['id']?>]" class="form-control text-center" value="<?=($s['written_mark']==-1?'A':$s['written_mark'])?>"></td>
-                        <td><input type="text" name="practical[<?=$s['id']?>]" class="form-control text-center" value="<?=($s['practical_mark']==-1?'A':$s['practical_mark'])?>"></td>
-                        <td class="fw-bold"><?=$s['total_mark']?></td>
+
+                        <?php if ($is_junior_ict): ?>
+                            <td>
+                                <input
+                                    type="text"
+                                    name="written[<?= subjectTeacherEscape($s['id']) ?>]"
+                                    class="form-control text-center st-mark-input"
+                                    data-student="<?= subjectTeacherEscape($s['id']) ?>"
+                                    value="<?= subjectTeacherJuniorWritten(
+                                        $s['mcq_mark'],
+                                        $s['written_mark']
+                                    ) ?>"
+                                    placeholder="-"
+                                >
+                            </td>
+
+                            <td>
+                                <input
+                                    type="text"
+                                    name="practical[<?= subjectTeacherEscape($s['id']) ?>]"
+                                    class="form-control text-center st-mark-input"
+                                    data-student="<?= subjectTeacherEscape($s['id']) ?>"
+                                    value="<?= subjectTeacherShowMark(
+                                        $s['practical_mark']
+                                    ) ?>"
+                                    placeholder="-"
+                                >
+                            </td>
+
+                        <?php elseif ($is_senior_ict): ?>
+                            <td>
+                                <input
+                                    type="text"
+                                    name="mcq[<?= subjectTeacherEscape($s['id']) ?>]"
+                                    class="form-control text-center st-mark-input"
+                                    data-student="<?= subjectTeacherEscape($s['id']) ?>"
+                                    value="<?= subjectTeacherShowMark(
+                                        $s['mcq_mark']
+                                    ) ?>"
+                                    placeholder="-"
+                                >
+                            </td>
+
+                            <td>
+                                <input
+                                    type="text"
+                                    name="practical[<?= subjectTeacherEscape($s['id']) ?>]"
+                                    class="form-control text-center st-mark-input"
+                                    data-student="<?= subjectTeacherEscape($s['id']) ?>"
+                                    value="<?= subjectTeacherShowMark(
+                                        $s['practical_mark']
+                                    ) ?>"
+                                    placeholder="-"
+                                >
+                            </td>
+
+                        <?php else: ?>
+                            <td>
+                                <input
+                                    type="text"
+                                    name="written[<?= subjectTeacherEscape($s['id']) ?>]"
+                                    class="form-control text-center st-mark-input"
+                                    data-student="<?= subjectTeacherEscape($s['id']) ?>"
+                                    value="<?= subjectTeacherShowMark(
+                                        $s['written_mark']
+                                    ) ?>"
+                                    placeholder="-"
+                                >
+                            </td>
+
+                            <td>
+                                <input
+                                    type="text"
+                                    name="mcq[<?= subjectTeacherEscape($s['id']) ?>]"
+                                    class="form-control text-center st-mark-input"
+                                    data-student="<?= subjectTeacherEscape($s['id']) ?>"
+                                    value="<?= subjectTeacherShowMark(
+                                        $s['mcq_mark']
+                                    ) ?>"
+                                    placeholder="-"
+                                >
+                            </td>
+
+                            <td>
+                                <input
+                                    type="text"
+                                    name="practical[<?= subjectTeacherEscape($s['id']) ?>]"
+                                    class="form-control text-center st-mark-input"
+                                    data-student="<?= subjectTeacherEscape($s['id']) ?>"
+                                    value="<?= subjectTeacherShowMark(
+                                        $s['practical_mark']
+                                    ) ?>"
+                                    placeholder="-"
+                                >
+                            </td>
+                        <?php endif; ?>
+
+                        <td class="fw-bold">
+                            <span id="st_total_<?= subjectTeacherEscape($s['id']) ?>">
+                                <?= number_format(
+                                    (float)($s['total_mark'] ?? 0),
+                                    2
+                                ) ?>
+                            </span>
+                        </td>
                     </tr>
                 <?php endforeach; ?>
                 </tbody>
@@ -276,6 +800,56 @@ sDD.addEventListener('change', function(){
             subDD.add(o); 
         }); 
     }
+});
+
+function stParseMarkValue(value) {
+    const normalized = String(value || '').trim().toUpperCase();
+
+    if (normalized === '' || normalized === 'A') {
+        return 0;
+    }
+
+    const number = parseFloat(normalized);
+    return Number.isFinite(number) ? number : 0;
+}
+
+function updateSubjectTeacherTotal(studentId) {
+    const inputs = document.querySelectorAll(
+        '.st-mark-input[data-student="' + studentId + '"]'
+    );
+
+    let total = 0;
+
+    inputs.forEach(function (input) {
+        total += stParseMarkValue(input.value);
+    });
+
+    const totalElement = document.getElementById(
+        'st_total_' + studentId
+    );
+
+    if (totalElement) {
+        totalElement.textContent = total.toFixed(2);
+    }
+}
+
+const subjectTeacherMarkInputs = document.querySelectorAll(
+    '.st-mark-input[data-student]'
+);
+
+const subjectTeacherStudentIds = new Set();
+
+subjectTeacherMarkInputs.forEach(function (input) {
+    const studentId = input.dataset.student;
+    subjectTeacherStudentIds.add(studentId);
+
+    input.addEventListener('input', function () {
+        updateSubjectTeacherTotal(studentId);
+    });
+});
+
+subjectTeacherStudentIds.forEach(function (studentId) {
+    updateSubjectTeacherTotal(studentId);
 });
 </script>
 <?php include 'footer_teacher.php'; ?>

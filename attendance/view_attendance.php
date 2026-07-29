@@ -14,7 +14,7 @@ require '../header.php'; // হেডার ফাইল
 // ২. ডাটাবেজ কানেকশন (যদি গ্লোবালি না থাকে)
 if (!isset($pdo_att)) {
     try {
-        $pdo_att = new PDO("mysql:host=localhost;port=3307;dbname=mytkxyz1_attendance;charset=utf8mb4", "mytkxyz1_attendance", "***2560***Bm");
+        $pdo_att = new PDO("mysql:host=localhost;port=3307;dbname=attendance;charset=utf8mb4", "root", "");
         $pdo_att->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
     } catch (PDOException $e) {
         die("Database Error: " . $e->getMessage());
